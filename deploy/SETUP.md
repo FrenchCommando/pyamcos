@@ -38,11 +38,19 @@ First time only: `git clone https://github.com/FrenchCommando/pyamcos.git ~/pyam
 
 ```sh
 cd ~/pyamcos
+previous=$(docker images -q pyamcos:arm64)
 docker load -i pyamcos-arm64.tar
 docker compose up -d --force-recreate app
 docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' pyamcos:arm64
+# remove exactly the image this deploy replaced, nothing else
+if [ -n "$previous" ] && [ "$previous" != "$(docker images -q pyamcos:arm64)" ]; then docker rmi "$previous"; fi
 ```
 The `platform (linux/arm64) does not match host (linux/arm/v7)` warning is expected and harmless.
+
+**Never clean up with `docker image prune`, not even with filters.** The Pi hosts other apps:
+`prune` removes every dangling image that matches, and fit-service's images carry the same
+`org.opencontainers.image.revision` label, so a label filter does not scope it to pyamcos. Remove
+the replaced image by its ID, as above.
 
 ## 4. Wire into the auth stack (Pi, first time only)
 
