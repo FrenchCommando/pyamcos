@@ -1,11 +1,12 @@
 """The computations behind the explainer: each probe runs one piece of pyamcos and returns what it saw.
 
-Probes call the library's own building blocks (cos_py._Cos, exercise_grid, richardson, ...) rather than
+Probes call the library's own building blocks (cos_py._Cos, exercise_grid, american, ...) rather than
 re-deriving them, so what the page shows is what the pricer does. Where a probe has to open up a loop
 (the backward recursion snapshots), it checks its result against the compiled pass and reports both.
-"""
-from __future__ import annotations
 
+The option is exercisable now and once a day at each close: the page's case carries the number of closes
+to expiry and the time to today's close, and turns them into the `exercise` times the library takes.
+"""
 import math
 import os
 import threading
@@ -17,13 +18,21 @@ from dataclasses import dataclass
 import numpy as np
 
 import pyamcos.cos_pricer as cos_pricer
-from pyamcos import ACCURATE, FAST, cos_implied_vol, cos_implied_vol_chain, cos_price, cos_py, forward_band_cos
+from pyamcos import cos_implied_vol, cos_implied_vol_chain, cos_price, cos_py, forward_band_cos
 from pyamcos.cos_market import Market, Step, exercise_grid
 from pyamcos.cos_pricer import _black, _intrinsic, _invert_on_grid, _market
 from pyamcos.forward_band import parity_start, select_forward_strikes, usable_forward_strikes
 
 RANGE_L = 10.0          # the truncation-range multiplier every public entry point uses
-PASS_N = 512            # cosine terms for the opened-up passes (FAST uses 512 too)
+DEFAULT_N = 512         # the library's default number of cosine terms
+REFERENCE_N = 1024      # for "true" prices the page then inverts or compares against
+
+
+def daily_closes(closes: int, first: float) -> list[float]:
+    """Exercise times on a plain clock where every day weighs 1: today's close is `first` of a day away
+    (0.5 for a midday snapshot), then one close per day; the life ends at the last close."""
+    life = first + closes - 1
+    return [(first + day) / life for day in range(closes)]
 
 
 @dataclass(frozen=True)
@@ -37,6 +46,8 @@ class Case:
     sigma: float                                   # total vol, sigma_annual * sqrt(T)
     flag: str                                      # "c" or "p"
     divs: tuple[tuple[float, float], ...]
+    closes: int                                    # exercise closes to expiry, expiry's included
+    first: float                                   # days from now to today's close, in (0, 1]
 
     @property
     def discount(self) -> float:
@@ -54,15 +65,19 @@ class Case:
     def is_call(self) -> bool:
         return self.flag == "c"
 
+    @property
+    def exercise(self) -> list[float]:
+        return daily_closes(closes=self.closes, first=self.first)
+
     def market(self, sigma: float | None = None) -> Market:
         return _market(S=self.spot, D=self.discount, F=self.forward,
                        sigma=self.sigma if sigma is None else sigma, divs=self.divs)
 
-    def price(self, strike, sigma: float | None = None, flag: str | None = None, settings: dict = FAST):
-        """pyamcos.cos_price on this case's (S, D, F, divs)."""
+    def price(self, strike, sigma: float | None = None, flag: str | None = None, terms: int = DEFAULT_N):
+        """pyamcos.cos_price on this case's (S, D, F, divs, exercise)."""
         return cos_price(S=self.spot, K=strike, D=self.discount, F=self.forward,
                          sigma=self.sigma if sigma is None else sigma, flag=flag or self.flag,
-                         divs=self.divs, settings=settings)
+                         divs=self.divs, exercise=self.exercise, N=terms)
 
 
 def _timed(func: Callable[[], object]) -> tuple[object, float]:
@@ -75,44 +90,50 @@ def _log_shift(market: Market) -> float:
     return sum(math.log1p(-dividend.delta) for dividend in market.divs_in(0.0, 1.0))
 
 
-def _american(market: Market, strike, is_call: bool, settings: dict = FAST) -> cos_py.CosResult:
-    return cos_py.american(mkt=market, K=strike, T=1.0, is_call=is_call, **settings)
+def _american(market: Market, strike, is_call: bool, exercise: list[float],
+              terms: int = DEFAULT_N) -> cos_py.CosResult:
+    return cos_py.american(mkt=market, K=strike, T=1.0, is_call=is_call, exercise=exercise, N=terms)
 
 
 def _european(market: Market, strike, is_call: bool) -> cos_py.CosResult:
-    return cos_py.european(mkt=market, K=strike, T=1.0, is_call=is_call, N=1024)
-
-
-def _bermudan(market: Market, strike, is_call: bool, steps: list[Step], terms: int = 1024) -> cos_py.CosResult:
-    return cos_py.bermudan(mkt=market, K=strike, T=1.0, is_call=is_call, steps=steps, N=terms, L=RANGE_L)
+    """No exercise before expiry: one step, the backward pass with exercise off (the library has no
+    european() since the daily-close change; this is what it did)."""
+    steps = exercise_grid(market, 1.0, [1.0])
+    engine = cos_py._engine(mkt=market, K=strike, T=1.0, is_call=is_call, steps=steps, N=REFERENCE_N, L=RANGE_L)
+    return cos_py._run(engine, steps, False, False)
 
 
 def _engine(market: Market, strike, is_call: bool, steps: list[Step]) -> cos_py._Cos:
-    """The engine the public entry points build: N raised for short steps, as in cos_py._engine."""
-    return cos_py._engine(mkt=market, K=strike, T=1.0, is_call=is_call, steps=steps, N=PASS_N, L=RANGE_L)
+    """The engine the public entry points build: N raised for short steps (not the first), as in cos_py._engine."""
+    return cos_py._engine(mkt=market, K=strike, T=1.0, is_call=is_call, steps=steps, N=DEFAULT_N, L=RANGE_L)
 
 
 def _black_price(case: Case) -> float:
     return float(_black(F=case.forward, K=case.strike, D=case.discount, sig=case.sigma, flag=case.flag))
 
 
+def _exercises(engine: cos_py._Cos, xstar: float) -> bool:
+    """False when boundary() returned an end of [a, b]: no exercise region at this date."""
+    return engine.a + 1e-9 < xstar < engine.b - 1e-9
+
+
 # ---- 1. pipeline overview --------------------------------------------------------------------------
 
 def overview(case: Case) -> dict:
     market = case.market()
-    fast, fast_ms = _timed(lambda: _american(market=market, strike=case.strike, is_call=case.is_call))
-    accurate, accurate_ms = _timed(lambda: _american(market=market, strike=case.strike, is_call=case.is_call,
-                                                     settings=ACCURATE))
+    exercise = case.exercise
+    result, result_ms = _timed(lambda: _american(market=market, strike=case.strike, is_call=case.is_call,
+                                                 exercise=exercise))
+    reference = _american(market=market, strike=case.strike, is_call=case.is_call, exercise=exercise,
+                          terms=REFERENCE_N)
     european = _european(market=market, strike=case.strike, is_call=case.is_call)
-    levels = []
-    for settings_name, settings in (("FAST", FAST), ("ACCURATE", ACCURATE)):
-        for level in range(settings["n_levels"]):
-            steps = exercise_grid(market, 1.0, settings["m0"], level)
-            engine = cos_py._engine(mkt=market, K=case.strike, T=1.0, is_call=case.is_call, steps=steps,
-                                    N=settings["N"], L=RANGE_L)
-            levels.append({"settings": settings_name, "level": level, "n_steps": len(steps),
-                           "dt_min": min(step.dt for step in steps), "N_asked": settings["N"],
-                           "N_used": engine.N, "range": engine.b - engine.a})
+    steps = exercise_grid(market, 1.0, exercise)
+    shortcut = case.is_call and cos_py.call_exercises_only_on_ex_dates(market)
+    priced_steps = steps
+    if shortcut:
+        anchors = sorted({step.t0 for step in steps if step.log_shift and step.t0 > 0.0} | {1.0})
+        priced_steps = exercise_grid(market, 1.0, anchors)
+    engine = _engine(market=market, strike=case.strike, is_call=case.is_call, steps=priced_steps)
     return {
         "discount": case.discount,
         "forward": case.forward,
@@ -120,12 +141,14 @@ def overview(case: Case) -> dict:
         "rate": market.rate,
         "q_implied": market.q,
         "log_moneyness": math.log(case.spot / case.strike),
-        "shortcut": case.is_call and cos_py.call_exercises_only_on_ex_dates(market),
-        "levels": levels,
-        "ex_date_nodes": len(exercise_grid(market, 1.0, 1, ex_dates_only=True)),
-        "fast": {"price": fast.price, "delta": fast.delta, "gamma": fast.gamma, "ms": fast_ms},
-        "accurate": {"price": accurate.price, "delta": accurate.delta, "gamma": accurate.gamma,
-                     "ms": accurate_ms},
+        "shortcut": shortcut,
+        "exercise": exercise,
+        "grid": {"n_steps": len(priced_steps), "first_dt": priced_steps[0].dt,
+                 "rest_dt_min": min((step.dt for step in priced_steps[1:]), default=priced_steps[0].dt),
+                 "N_asked": DEFAULT_N, "N_used": engine.N, "range": engine.b - engine.a,
+                 "shifted": sum(1 for step in priced_steps if step.log_shift)},
+        "price": {"price": result.price, "delta": result.delta, "gamma": result.gamma, "ms": result_ms},
+        "reference": {"price": reference.price, "N": REFERENCE_N},
         "european": european.price,
         "black": _black_price(case=case),
         "intrinsic": float(_intrinsic(case.spot, case.strike, case.flag)),
@@ -139,7 +162,7 @@ def cos_density(case: Case, n_terms: int) -> dict:
     European price error as the number of terms grows (raw engine: no automatic raise of N)."""
     market = case.market()
     shift = _log_shift(market=market)
-    ex_date_steps = exercise_grid(market, 1.0, 1, ex_dates_only=True)
+    one_step = exercise_grid(market, 1.0, [1.0])
 
     def engine_for(terms: int) -> cos_py._Cos:
         return cos_py._Cos(mkt=market, K=case.strike, T=1.0, is_call=case.is_call, N=terms, L=RANGE_L)
@@ -167,7 +190,7 @@ def cos_density(case: Case, n_terms: int) -> dict:
     convergence = []
     for terms in (4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256):
         density_err = float(np.max(np.abs(series(terms=terms)[1] - exact)))
-        price = float(engine_for(terms=terms).run(ex_date_steps, exercise=False).price)
+        price = float(engine_for(terms=terms).run(one_step, exercise=False).price)
         convergence.append({"terms": terms, "density_err": density_err, "price_err": abs(price - black)})
     return {
         "a": lower, "b": upper, "L": RANGE_L, "mean": mean, "std": std, "shift": shift, "mu": engine.mu,
@@ -178,20 +201,15 @@ def cos_density(case: Case, n_terms: int) -> dict:
 
 # ---- 3. the backward recursion, opened up ----------------------------------------------------------
 
-def _exercises(engine: cos_py._Cos, xstar: float) -> bool:
-    """False when boundary() returned an end of [a, b]: no exercise region at this date."""
-    return engine.a + 1e-9 < xstar < engine.b - 1e-9
-
-
-def recursion(case: Case, n_dates: int, n_snapshots: int = 4) -> dict:
-    """Runs _Cos.run's loop step by step (same calls, same order) and records, at a few exercise dates,
-    the continuation value against the payoff, plus the boundary x*_m at every date."""
+def recursion(case: Case, n_snapshots: int = 4) -> dict:
+    """Runs _Cos.run's loop step by step (same calls, same order) on the case's daily closes and records,
+    at a few closes, the continuation value against the payoff, plus the boundary x*_m at every close."""
     market = case.market()
-    steps = exercise_grid(market, 1.0, n_dates)
+    steps = exercise_grid(market, 1.0, case.exercise)
     engine = _engine(market=market, strike=case.strike, is_call=case.is_call, steps=steps)
     lower, upper = engine.a, engine.b
     node_count = len(steps) - 1
-    picks = {int(round(pos)) for pos in np.linspace(0, node_count - 1, n_snapshots)}
+    picks = {int(round(pos)) for pos in np.linspace(0, node_count - 1, n_snapshots)} if node_count else set()
     moneyness = np.linspace(0.1, 1.8, 500)
     window = np.log(moneyness)
     window_basis = np.exp(1j * np.outer(window - lower, engine.u))
@@ -208,7 +226,7 @@ def recursion(case: Case, n_dates: int, n_snapshots: int = 4) -> dict:
         xstar = engine.boundary(phi_v, disc, guess)
         guess = xstar
         s_star = case.strike * math.exp(xstar) if _exercises(engine=engine, xstar=xstar) else None
-        boundary.append({"t": step.t0, "s_star": s_star})
+        boundary.append({"t": step.t0, "s_star": s_star, "drop_after": step.log_shift != 0.0})
         if index - 1 in picks:
             snapshots.append({
                 "t": step.t0, "moneyness": moneyness, "s_star": s_star,
@@ -221,46 +239,54 @@ def recursion(case: Case, n_dates: int, n_snapshots: int = 4) -> dict:
     phi_v = engine.phi(first) * coeffs * engine.w
     basis = np.exp(1j * (engine.x0[0] - lower) * engine.u)
     opened = case.strike * engine.disc(first) * float(np.real(basis @ phi_v))
-    compiled = _bermudan(market=market, strike=case.strike, is_call=case.is_call, steps=steps, terms=engine.N)
+    compiled = cos_py.bermudan(mkt=market, K=case.strike, T=1.0, is_call=case.is_call, steps=steps,
+                               N=engine.N, L=RANGE_L)
     return {
-        "a": lower, "b": upper, "N": engine.N, "n_steps": len(steps),
-        "dt_min": min(step.dt for step in steps),
+        "a": lower, "b": upper, "N": engine.N, "n_steps": len(steps), "first_dt": first.dt,
         "boundary": boundary[::-1], "snapshots": snapshots[::-1],
         "ex_dates": [dividend.t for dividend in market.divs_in(0.0, 1.0)],
         "expiry_coeffs": expiry_coeffs, "start_coeffs": np.abs(coeffs),
         "price_opened": opened, "price_compiled": float(compiled.price),
-        "price_american": float(_american(market=market, strike=case.strike, is_call=case.is_call).price),
+        "price_american": float(_american(market=market, strike=case.strike, is_call=case.is_call,
+                                          exercise=case.exercise).price),
     }
 
 
 # ---- 4. discrete dividends --------------------------------------------------------------------------
 
 def dividends(case: Case) -> dict:
-    """The exercise grid around the ex-dates, and the same forward reached through a continuous yield."""
+    """Where each drop goes on the daily grid, and the same forward reached through a continuous yield."""
     market = case.market()
+    exercise = case.exercise
     continuous = Market(spot=market.spot, rate=market.rate, sigma=market.sigma,
                         q=market.q - math.log(case.div_factor), dividends=())
-    grid = exercise_grid(market, 1.0, FAST["m0"], 0)
+    steps = exercise_grid(market, 1.0, exercise)
 
     def prices(mkt_case: Market) -> dict:
         return {flag: {
-            "american": float(_american(market=mkt_case, strike=case.strike, is_call=flag == "c").price),
+            "american": float(_american(market=mkt_case, strike=case.strike, is_call=flag == "c",
+                                        exercise=exercise).price),
             "european": float(_european(market=mkt_case, strike=case.strike, is_call=flag == "c").price),
         } for flag in "cp"}
 
     def boundary(mkt_case: Market) -> list:
-        steps = exercise_grid(mkt_case, 1.0, 128)
-        engine = _engine(market=mkt_case, strike=case.strike, is_call=case.is_call, steps=steps)
-        result = engine.run(steps, exercise=True, want_boundary=True)
+        grid = exercise_grid(mkt_case, 1.0, exercise)
+        engine = _engine(market=mkt_case, strike=case.strike, is_call=case.is_call, steps=grid)
+        result = engine.run(grid, exercise=True, want_boundary=True)
         return [{"t": when, "s_star": case.strike * ratio
                  if _exercises(engine=engine, xstar=math.log(ratio)) else None}
                 for when, ratio in result.boundary]
 
+    anchors = []
+    for dividend in market.divs_in(0.0, 1.0):
+        anchor = max(knot for knot in [0.0, *exercise] if knot <= dividend.t)
+        anchors.append({"t": dividend.t, "delta": dividend.delta, "anchor": anchor,
+                        "log_shift": math.log1p(-dividend.delta)})
     return {
-        "grid_times": [step.t0 for step in grid] + [1.0],
-        "grid_shifts": [step.log_shift for step in grid],
-        "divs": [{"t": dividend.t, "delta": dividend.delta, "log_shift": math.log1p(-dividend.delta)}
-                 for dividend in market.divs_in(0.0, 1.0)],
+        "exercise": exercise,
+        "step_starts": [step.t0 for step in steps],
+        "step_shifts": [step.log_shift for step in steps],
+        "divs": anchors,
         "q_discrete": market.q, "q_continuous": continuous.q,
         "discrete": prices(mkt_case=market), "continuous": prices(mkt_case=continuous),
         "boundary_discrete": boundary(mkt_case=market), "boundary_continuous": boundary(mkt_case=continuous),
@@ -268,58 +294,26 @@ def dividends(case: Case) -> dict:
     }
 
 
-# ---- 5. Richardson: Bermudan -> American ------------------------------------------------------------
+# ---- 5. exercise frequency: what once a day is worth ------------------------------------------------
 
-def richardson(case: Case) -> dict:
-    """Bermudans on nested grids. Levels must come from exercise_grid(m0, level), not from a larger m0:
-    the per-segment ceil(m0 * len) only halves every step exactly when the level doubles it."""
+def frequency(case: Case) -> dict:
+    """The same option with 1, 2, 5, ... evenly spaced exercise times over its life. Each extra time is an
+    extra right, so the price rises with the count; the case's own daily grid is marked. The densest grid
+    stands in for continuous exercise, which the library no longer prices: the contract is daily."""
     market = case.market()
-
-    def bermudan_level(m0: int, level: int) -> dict:
-        steps = exercise_grid(market, 1.0, m0, level)
-        result, millis = _timed(lambda: _bermudan(market=market, strike=case.strike, is_call=case.is_call,
-                                                  steps=steps))
-        return {"m0": m0, "level": level, "n_steps": len(steps), "h": 1.0 / len(steps),
-                "price": float(result.price), "ms": millis}
-
-    points = [bermudan_level(m0=16, level=level) for level in range(8)]       # 16 .. 2048 per unit time
-
-    def extrapolate(m0: int, levels: range, exponents: tuple[float, ...]) -> tuple[float, list[dict]]:
-        used = [bermudan_level(m0=m0, level=level) for level in levels]
-        value = cos_py.richardson(values=[point["price"] for point in used], h=[point["h"] for point in used],
-                                  exponents=exponents)
-        return value, used
-
-    accurate_value, accurate_used = extrapolate(m0=ACCURATE["m0"], levels=range(3), exponents=(1.0, 1.5))
-    widths = np.array([point["h"] for point in accurate_used])
-    design = np.column_stack([np.ones(3), widths, widths ** 1.5])
-    intercept, slope_1, slope_15 = np.linalg.solve(design, [point["price"] for point in accurate_used])
-    curve_h = np.linspace(0.0, 1.0 / 16, 200)
-    shortcut = case.is_call and cos_py.call_exercises_only_on_ex_dates(market)
-    exact_call = None
-    if shortcut:
-        exact_steps = exercise_grid(market, 1.0, 1, ex_dates_only=True)
-        exact_call = float(_bermudan(market=market, strike=case.strike, is_call=True, steps=exact_steps).price)
+    points = []
+    for count in (1, 2, 3, 5, 10, 20, 50, 100, 250, 500, 1000):
+        exercise = [day / count for day in range(1, count + 1)]
+        result, millis = _timed(lambda exercise=exercise: _american(
+            market=market, strike=case.strike, is_call=case.is_call, exercise=exercise))
+        points.append({"count": count, "price": float(result.price), "ms": millis})
+    own, own_ms = _timed(lambda: _american(market=market, strike=case.strike, is_call=case.is_call,
+                                           exercise=case.exercise))
     return {
         "points": points,
-        "accurate_used": accurate_used,
-        "fit": {"A": intercept, "c1": slope_1, "c15": slope_15,
-                "h": curve_h, "price": intercept + slope_1 * curve_h + slope_15 * curve_h ** 1.5},
-        "extrapolations": [
-            {"label": "m0 = 64, levels 0-2, exponents (1, 1.5)  [FAST's dates, N = 1024]",
-             "price": extrapolate(m0=FAST["m0"], levels=range(3), exponents=(1.0, 1.5))[0]},
-            {"label": "m0 = 128, levels 0-2, exponents (1, 1.5)  [ACCURATE]",
-             "price": accurate_value},
-            {"label": "m0 = 128, levels 0-2, integer exponents (1, 2)",
-             "price": extrapolate(m0=ACCURATE["m0"], levels=range(3), exponents=(1.0, 2.0))[0]},
-            {"label": "m0 = 128, levels 0-1, exponent (1) only",
-             "price": extrapolate(m0=ACCURATE["m0"], levels=range(2), exponents=(1.0,))[0]},
-            {"label": "m0 = 128, levels 2-4, exponents (1, 1.5)  [finer reference]",
-             "price": extrapolate(m0=ACCURATE["m0"], levels=range(2, 5), exponents=(1.0, 1.5))[0]},
-        ],
-        "library_fast": float(case.price(strike=case.strike)),
-        "library_accurate": float(case.price(strike=case.strike, settings=ACCURATE)),
-        "shortcut": shortcut, "exact_call": exact_call,
+        "own": {"count": case.closes, "price": float(own.price), "ms": own_ms},
+        "european": float(_european(market=market, strike=case.strike, is_call=case.is_call).price),
+        "intrinsic": float(_intrinsic(case.spot, case.strike, case.flag)),
     }
 
 
@@ -327,20 +321,23 @@ def richardson(case: Case) -> dict:
 
 def chain(case: Case, lower: float, upper: float, count: int) -> dict:
     market = case.market()
+    exercise = case.exercise
     strikes = np.linspace(lower * case.spot, upper * case.spot, count)
-    american, american_ms = _timed(lambda: _american(market=market, strike=strikes, is_call=case.is_call))
+    american, american_ms = _timed(lambda: _american(market=market, strike=strikes, is_call=case.is_call,
+                                                     exercise=exercise))
     european = _european(market=market, strike=strikes, is_call=case.is_call)
     sample = strikes[:3]
-    sample_ms = _timed(lambda: [_american(market=market, strike=float(strike), is_call=case.is_call)
-                                for strike in sample])[1]
+    sample_ms = _timed(lambda: [_american(market=market, strike=float(strike), is_call=case.is_call,
+                                          exercise=exercise) for strike in sample])[1]
 
     def priced(spot: float) -> float:
         bumped = Market(spot=spot, rate=market.rate, sigma=market.sigma, q=market.q, dividends=market.dividends)
-        return float(_american(market=bumped, strike=case.strike, is_call=case.is_call, settings=ACCURATE).price)
+        return float(_american(market=bumped, strike=case.strike, is_call=case.is_call, exercise=exercise,
+                               terms=REFERENCE_N).price)
 
     bump = 5e-3 * case.spot
     price_up, price_mid, price_down = priced(case.spot + bump), priced(case.spot), priced(case.spot - bump)
-    here = _american(market=market, strike=case.strike, is_call=case.is_call, settings=ACCURATE)
+    here = _american(market=market, strike=case.strike, is_call=case.is_call, exercise=exercise, terms=REFERENCE_N)
     return {
         "strikes": strikes, "american": american.price, "european": european.price,
         "intrinsic": _intrinsic(case.spot, strikes, case.flag),
@@ -355,7 +352,7 @@ def chain(case: Case, lower: float, upper: float, count: int) -> dict:
 # ---- 7. implied vols: a chain inverted on vol grids --------------------------------------------------
 
 def implied_vols(case: Case, skew: float, curvature: float) -> dict:
-    """Prices a smile (ACCURATE, one strike at a time, so every strike has its own vol), then re-runs the
+    """Prices a smile (N = 1024, one strike at a time, so every strike has its own vol), then re-runs the
     first two stages of cos_implied_vol_chain with its defaults, keeping the grids, and checks the
     result against the library call."""
     strikes = case.spot * np.linspace(0.8, 1.2, 17)
@@ -363,7 +360,7 @@ def implied_vols(case: Case, skew: float, curvature: float) -> dict:
     true_vol = np.maximum(case.sigma - skew * log_k + curvature * log_k ** 2, 0.01)
     with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
         prices = np.array(list(pool.map(lambda pair: float(case.price(strike=pair[0], sigma=pair[1],
-                                                                      settings=ACCURATE)),
+                                                                      terms=REFERENCE_N)),
                                         zip(strikes, true_vol, strict=True))))
     intrinsic = _intrinsic(case.spot, strikes, case.flag)
 
@@ -387,14 +384,15 @@ def implied_vols(case: Case, skew: float, curvature: float) -> dict:
     iv_fine = _invert_on_grid(prices, intrinsic, fine, fine_prices)
     library, library_ms = _timed(lambda: cos_implied_vol_chain(
         prices=prices, S=case.spot, K_arr=strikes, D=case.discount, F=case.forward, flag=case.flag,
-        divs=case.divs))
+        divs=case.divs, exercise=case.exercise))
     middle = len(strikes) // 2
     single, single_ms = _timed(lambda: cos_implied_vol(
         price=prices[middle], S=case.spot, K=strikes[middle], D=case.discount, F=case.forward,
-        flag=case.flag, divs=case.divs))
+        flag=case.flag, divs=case.divs, exercise=case.exercise))
+    sentinel_closes = daily_closes(closes=20, first=0.5)
 
     def sentinel(quote: float, strike: float) -> float:
-        return cos_implied_vol(price=quote, S=100.0, K=strike, D=0.999, F=100.08, flag="c")
+        return cos_implied_vol(price=quote, S=100.0, K=strike, D=0.999, F=100.08, flag="c", exercise=sentinel_closes)
 
     sentinels = [
         {"quote": "ITM call K=80, quote 20.00 = intrinsic", "iv": sentinel(quote=20.0, strike=80.0)},
@@ -450,7 +448,7 @@ def forward(case: Case, spread: float, n_strikes: int, bad_quote: float, skew: f
             band, band_ms = _timed(lambda: forward_band_cos(
                 call_bid=quotes["c_bid"], call_ask=quotes["c_ask"], put_bid=quotes["p_bid"],
                 put_ask=quotes["p_ask"], strikes=strikes, S=case.spot, D=case.discount, divs=case.divs,
-                n_strikes=n_strikes))
+                exercise=case.exercise, n_strikes=n_strikes))
         finally:
             cos_pricer.cos_implied_vol_chain = library_chain
 
@@ -479,29 +477,43 @@ def forward(case: Case, spread: float, n_strikes: int, bad_quote: float, skew: f
 
 # ---- 9. validation and speed ------------------------------------------------------------------------
 
+def _bermudan_put_quadrature(spot: float, strike: float, rate: float, sigma: float, first_close: float,
+                             drop: float) -> float:
+    """Independent reference (same as tests/test_cos.py): a put exercisable at first_close and at expiry,
+    a proportional drop just after the first close. The continuation at the close is a Black put on the
+    ex-dividend forward; the expectation over S at the close is a fine trapezoid in the standard normal."""
+    tail = 1.0 - first_close
+    normal = np.linspace(-12.0, 12.0, 240001)
+    at_close = spot * np.exp((rate - 0.5 * sigma ** 2) * first_close + sigma * math.sqrt(first_close) * normal)
+    forward_after = at_close * (1.0 - drop) * math.exp(rate * tail)
+    continuation = _black(forward_after, strike, math.exp(-rate * tail), sigma * math.sqrt(tail), "p")
+    value = np.maximum(strike - at_close, continuation)
+    density = np.exp(-0.5 * normal ** 2) / math.sqrt(2.0 * math.pi)
+    return math.exp(-rate * first_close) * float(np.trapezoid(value * density, normal))
+
+
 def validation() -> dict:
-    """The test suite's independent Crank-Nicolson references, priced live, plus Python vs compiled."""
-    divs = ((0.2, 0.01), (0.45, 0.012), (0.7, 0.01), (0.95, 0.012))
-    cases = [
-        ("Put S=100 K=110 r=10% vol=20%, no dividends",
-         Case(spot=100.0, strike=110.0, rate=0.10, borrow=0.0, sigma=0.20, flag="p", divs=()),
-         10.719195493516231),
-        ("Put S=100 K=100 r=4% vol=25%, 4 dividends",
-         Case(spot=100.0, strike=100.0, rate=0.04, borrow=0.0, sigma=0.25, flag="p", divs=divs),
-         9.849848992696286),
-        ("Call S=100 K=100 r=4% vol=25%, 4 dividends",
-         Case(spot=100.0, strike=100.0, rate=0.04, borrow=0.0, sigma=0.25, flag="c", divs=divs),
-         9.846769064234877),
-    ]
+    """COS against direct quadrature on two-date Bermudan puts, priced live, plus Python vs compiled."""
     rows = []
-    for label, case, reference in cases:
-        fast, fast_ms = _timed(lambda case=case: float(case.price(strike=case.strike)))
-        accurate, accurate_ms = _timed(lambda case=case: float(case.price(strike=case.strike, settings=ACCURATE)))
-        rows.append({"case": label, "reference": reference, "fast": fast, "fast_err": fast - reference,
-                     "fast_ms": fast_ms, "accurate": accurate, "accurate_err": accurate - reference,
-                     "accurate_ms": accurate_ms})
-    market = cases[1][1].market()
-    steps = exercise_grid(market, 1.0, 128)
+    for label, strike, rate, first_close, drop in (
+            ("Put K=110, r=10%, σ=25%, closes at 0.5 and 1", 110.0, 0.10, 0.5, 0.0),
+            ("Put K=100, r=6%, σ=25%, closes at 0.3 and 1, 3% drop at 0.35", 100.0, 0.06, 0.3, 0.03)):
+        divs = [(first_close + 0.05, drop)] if drop else []
+        fwd = 100.0 * (1.0 - drop) * math.exp(rate)
+        reference = _bermudan_put_quadrature(spot=100.0, strike=strike, rate=rate, sigma=0.25,
+                                             first_close=first_close, drop=drop)
+        for terms in (DEFAULT_N, REFERENCE_N):
+            got, millis = _timed(lambda terms=terms, strike=strike, rate=rate, divs=divs, fwd=fwd,
+                                 first_close=first_close: float(cos_price(
+                                     S=100.0, K=strike, D=math.exp(-rate), F=fwd, sigma=0.25, flag="p",
+                                     divs=divs, exercise=[first_close, 1.0], N=terms)))
+            rows.append({"case": label, "N": terms, "reference": reference, "cos": got,
+                         "error": got - reference, "ms": millis})
+    divs = ((0.2, 0.01), (0.45, 0.012), (0.7, 0.01), (0.95, 0.012))
+    case = Case(spot=100.0, strike=100.0, rate=0.04, borrow=0.0, sigma=0.25, flag="p", divs=divs,
+                closes=63, first=0.5)
+    market = case.market()
+    steps = exercise_grid(market, 1.0, case.exercise)
     engine = _engine(market=market, strike=100.0, is_call=False, steps=steps)
     python_result, python_ms = _timed(lambda: engine.run(steps, exercise=True))
     compiled_result, compiled_ms = _timed(lambda: cos_py._run(engine, steps, True, False))

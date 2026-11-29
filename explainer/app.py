@@ -2,8 +2,6 @@
 
 Run from the repository root:  .venv\\Scripts\\python -m uvicorn explainer.app:app --port 8000
 """
-from __future__ import annotations
-
 import math
 import threading
 from collections.abc import Callable
@@ -32,19 +30,17 @@ class CaseIn(BaseModel):
     sigma: float = Field(default=0.25, gt=0.005, le=2.0)
     flag: Literal["c", "p"] = "p"
     divs: list[tuple[float, float]] = Field(default=[(0.2, 0.01), (0.45, 0.012), (0.7, 0.01), (0.95, 0.012)])
+    closes: int = Field(default=63, ge=1, le=1000)           # exercise closes to expiry, expiry's included
+    first: float = Field(default=0.5, gt=0.0, le=1.0)        # days from now to today's close
 
     def to_case(self) -> probes.Case:
         divs = tuple((float(frac), float(delta)) for frac, delta in self.divs if 0.0 <= frac < 1.0 and 0.0 <= delta < 0.5)
         return probes.Case(spot=self.spot, strike=self.strike, rate=self.rate, borrow=self.borrow,
-                           sigma=self.sigma, flag=self.flag, divs=divs)
+                           sigma=self.sigma, flag=self.flag, divs=divs, closes=self.closes, first=self.first)
 
 
 class DensityIn(CaseIn):
     n_terms: int = Field(default=32, ge=2, le=1024)
-
-
-class RecursionIn(CaseIn):
-    n_dates: int = Field(default=32, ge=2, le=512)
 
 
 class ChainIn(CaseIn):
@@ -108,8 +104,8 @@ def density(body: DensityIn) -> JSONResponse:
 
 
 @app.post("/api/recursion")
-def recursion(body: RecursionIn) -> JSONResponse:
-    return _respond(compute=lambda: probes.recursion(case=body.to_case(), n_dates=body.n_dates))
+def recursion(body: CaseIn) -> JSONResponse:
+    return _respond(compute=lambda: probes.recursion(case=body.to_case()))
 
 
 @app.post("/api/dividends")
@@ -117,9 +113,9 @@ def dividends(body: CaseIn) -> JSONResponse:
     return _respond(compute=lambda: probes.dividends(case=body.to_case()))
 
 
-@app.post("/api/richardson")
-def richardson(body: CaseIn) -> JSONResponse:
-    return _respond(compute=lambda: probes.richardson(case=body.to_case()))
+@app.post("/api/frequency")
+def frequency(body: CaseIn) -> JSONResponse:
+    return _respond(compute=lambda: probes.frequency(case=body.to_case()))
 
 
 @app.post("/api/chain")

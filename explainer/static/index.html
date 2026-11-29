@@ -21,7 +21,7 @@
     <li><a href="#cos">The cosine expansion</a></li>
     <li><a href="#recursion">Backward recursion &amp; boundary</a></li>
     <li><a href="#dividends">Discrete dividends</a></li>
-    <li><a href="#richardson">Bermudan → American</a></li>
+    <li><a href="#frequency">Exercise once a day</a></li>
     <li><a href="#chain">One recursion, whole chain</a></li>
     <li><a href="#ivs">Implied vols</a></li>
     <li><a href="#forward">The forward band</a></li>
@@ -39,6 +39,8 @@
     <label>q·T (borrow) <input name="borrow" type="number" step="any" value="0"></label>
     <label>σ total <input name="sigma" type="number" step="any" value="0.25"></label>
     <label>dividends: frac:δ, … <input name="divs" class="wide" value="0.2:0.01, 0.45:0.012, 0.7:0.01, 0.95:0.012"></label>
+    <label>closes to expiry <input name="closes" type="number" step="1" min="1" value="63"></label>
+    <label>days to today's close <input name="first" type="number" step="0.05" min="0.01" max="1" value="0.5"></label>
   </form>
   <div class="derived" id="derived"></div>
 </div>
@@ -51,22 +53,27 @@
     <li><b>Market from quotes.</b> <code>_market</code> turns \((S, D, F, \sigma, \text{divs})\) into a flat-parameter GBM:
       \(r = -\ln D\), and the carry \(q\) is whatever makes the dividends and the forward agree:
       \(S\prod_i(1-\delta_i)\,e^{r-q} = F\).</li>
-    <li><b>Pick a path.</b> A call with \(q \le 0,\ r \ge 0\) is only ever exercised just before an ex-date, so it is one
-      exact Bermudan on the ex-dates and expiry. Everything else is a Richardson extrapolation over three Bermudans.</li>
-    <li><b>Exercise grids.</b> <code>exercise_grid</code> makes the ex-dates knots, then cuts every segment between knots into
-      \(\lceil m_0 \cdot \text{len}\rceil \cdot 2^{\text{level}}\) equal steps, so every level halves every step exactly.</li>
-    <li><b>Engine.</b> <code>_engine</code> fixes the truncation range \([a,b]\) and the number of cosine terms \(N\), raising
-      \(N\) (to a power of two) when the shortest step makes the transition density too narrow for the series.</li>
+    <li><b>Exercise grid.</b> The caller passes <code>exercise</code>: the closes after now, as fractions of the life, the last
+      1.0. <code>exercise_grid</code> makes one step between consecutive closes (and from now to the first close), and puts each
+      dividend drop on the step that starts at the last close before it.</li>
+    <li><b>Pick a path.</b> A call with \(q \le 0,\ r \ge 0\) is only ever exercised at the close before a drop or at expiry, so
+      it is priced on those closes alone. Everything else uses every close.</li>
+    <li><b>Engine.</b> <code>_engine</code> fixes the truncation range \([a,b]\) and the number of cosine terms \(N\) (default
+      512), raising \(N\) (to a power of two) when the shortest step makes the transition density too narrow for the series.
+      The first step, now to today's close, is left out of that test: it is only evaluated at the spot.</li>
     <li><b>Backward pass.</b> <code>bermudan_pass</code> (Cython, no GIL) runs the COS recursion on the cosine coefficients from
       expiry to \(t=0\) and returns \(v,\ \partial_x v,\ \partial_x^2 v\) at \(x_0=\ln(S/K)\) for every strike at once.</li>
-    <li><b>Extrapolate.</b> Price, delta and gamma are each Richardson-combined over the three levels with error exponents \((1, 1.5)\).</li>
-    <li><b>Floor.</b> Anything below intrinsic becomes intrinsic (exercise at \(t=0\), which the recursion never does: \(t=0\) is not a node).</li>
+    <li><b>Floor.</b> Anything below intrinsic becomes intrinsic: exercise now, at \(t=0\), which the recursion never does
+      (\(t=0\) is not a node). Trading the stock now and exercising today locks in today's intrinsic, so it is a real lower bound.</li>
   </ol>
+  <p>That is the whole model: <b>one exact Bermudan on the daily closes</b>, plus exercise now. There is no extrapolation to a
+    continuous-exercise American. Exercise happens at the close, once a day, so the daily Bermudan <i>is</i> the contract as
+    traded, not an approximation of it. Section 6 shows what a continuous-exercise model would add, and why it is not used.</p>
 
   <h3>Live: this case</h3>
   <div id="overview-out" class="grid-2"></div>
   <div class="where">Code: <code>cos_pricer.cos_price</code> → <code>cos_pricer._market</code> → <code>cos_py.american</code> →
-    <code>cos_market.exercise_grid</code> → <code>cos_py._engine</code> → <code>cos_core.bermudan_pass</code> → <code>cos_py.richardson</code>.</div>
+    <code>cos_market.exercise_grid</code> → <code>cos_py._engine</code> → <code>cos_core.bermudan_pass</code>.</div>
 </section>
 
 <!-- 2 ---------------------------------------------------------------------------------------- -->
@@ -80,6 +87,12 @@
       At \(\text{frac}=0\) the drop is tonight: still ahead, with exercise allowed before it, carried by the first step.
       A negative frac is already in the spot and is dropped.
       Two expiries with the same total vol, discount and fractional dividend schedule are the same problem.</li>
+    <li><b>Exercise times come from the caller's clock.</b> pyamcos has no calendar. The caller places today's close, every
+      later close and expiry on one float clock and passes them as fractions of the life. fit-service uses a business-time
+      clock: each business day weighs 1, 0.4 of it overnight (previous close to 09:30) and 0.6 over trading hours, so a midday
+      snapshot is 0.3 of a day from today's close, and an ex-date sits at its 09:30 open. The same clock must define the life
+      that the total \(\sigma\) and \(D\) refer to. This page uses a plain clock: every day weighs 1, today's close is the
+      "days to today's close" input away, and the life is that plus one day per further close.</li>
     <li><b>Dividends are proportional:</b> \(S(t_d^+) = (1-\delta)\,S(t_d^-)\). That keeps the log price a Lévy process with
       deterministic jumps, so the characteristic function stays closed-form and the problem stays homogeneous in \((S,K)\), which
       section 7 relies on.</li>
@@ -93,7 +106,7 @@
     from them, so you can move one thing at a time. The library then backs \(q\) out of \(F\) again: you can check below that it
     comes back to the borrow you typed, up to rounding. A zero borrow comes back as about 1e-17, not 0.0, which is why the call
     shortcut tests \(q \le 10^{-12}\) (<code>Q_TOL</code>) rather than \(q = 0\). The old test was <code>q == 0.0</code>, which a
-    backed-out \(q\) never met, so every call took the ~900-step Richardson path.</p>
+    backed-out \(q\) never met, so every call took the slow general path.</p>
   <div id="conventions-out"></div>
   <div class="where">Code: <code>cos_pricer._market</code>, <code>cos_market.Market</code>, <code>cos_py.Q_TOL</code>.</div>
 </section>
@@ -119,7 +132,9 @@
       falls faster than any power of \(N\). The catch is \(\Delta\): a short step means a narrow density, a slowly decaying
       \(\varphi\), and many more terms. <code>_engine</code> enforces \(u_{N}\,\sigma\sqrt{\Delta_{\min}} \ge 5\), so at the last
       term \(|\varphi| \le e^{-12.5}\approx 4\times10^{-6}\), and raises \(N\) to the next power of two (capped at 8192) if not.
-      Section 1's table shows this: FAST's \(N=512\) is right at the edge for its 260-step level.</li>
+      Daily steps are long enough that 512 terms almost always pass. The first step (now to today's close) is left out of the
+      test: a snapshot a minute before the close would otherwise push \(N\) to the cap for nothing, since that step is only
+      evaluated at the spot, never projected back onto cosines. Section 1's table shows the \(N\) actually used.</li>
     <li><b>Truncation error.</b> The mass outside \([a,b]\). The code does not use the paper's cumulant rule. It takes every
       strike's \(x_0\), and each one's terminal mean, and pads by \(L\sigma\sqrt{T}\) with \(L=10\) on both sides: ten standard
       deviations, so the lost mass is far below the series error. Pricing a wide chain widens \([a,b]\), which in turn costs terms.</li>
@@ -145,7 +160,7 @@
 <!-- 4 ---------------------------------------------------------------------------------------- -->
 <section class="panel" id="recursion">
   <h2>4. The backward recursion and the exercise boundary</h2>
-  <p class="lede">A Bermudan is the cosine expansion applied backwards, one exercise date at a time, on the coefficients \(V_k\) instead of on the function.</p>
+  <p class="lede">The price is a Bermudan on the daily closes: the cosine expansion applied backwards, one close at a time, on the coefficients \(V_k\) instead of on the function.</p>
   <p>At expiry, \(V_k(T)\) are the payoff's coefficients, in closed form. At each earlier exercise date \(t_m\) the value is
     \(\max(g, c)\), payoff against continuation, and the two cross at one point \(x^*_m\). A put exercises on \([a, x^*_m]\) and
     continues on \([x^*_m, b]\); a call does the opposite. So the new coefficients split at \(x^*_m\):</p>
@@ -167,15 +182,12 @@
   <p><b>The last step</b>, \(t_1 \to 0\), is not an exercise date: the series is evaluated at every strike's \(x_0\), together
     with its first two \(x\)-derivatives, which are just the series with \(iu_k\) and \(-u_k^2\) folded in. That is where delta and
     gamma come from (section 7).</p>
-  <div class="controls">
-    <label>exercise dates per unit time, m₀ <select id="rec-dates"><option>8</option><option>16</option><option selected>32</option><option>64</option><option>128</option></select></label>
-  </div>
   <div class="grid-2">
-    <div class="chart-card"><h4>Continuation against payoff, at four exercise dates</h4>
+    <div class="chart-card"><h4>Continuation against payoff, at four of the closes</h4>
       <p class="note">Both curves come from the series. Where they meet is \(S^*_m = K e^{x^*_m}\) (dots).</p>
       <div id="rec-snapshots"></div></div>
     <div class="chart-card"><h4>Exercise boundary \(S^*(t)\)</h4>
-      <p class="note">Dashed lines are ex-dates. A date with no exercise region has no point.</p>
+      <p class="note">One point per close. Dashed lines are ex-dates. A close with no exercise region has no point.</p>
       <div id="rec-boundary"></div></div>
   </div>
   <div class="chart-card"><h4>Coefficient magnitudes \(|V_k|\): at expiry, and at the first date after \(t=0\)</h4>
@@ -193,67 +205,64 @@
 <!-- 5 ---------------------------------------------------------------------------------------- -->
 <section class="panel" id="dividends">
   <h2>5. Discrete dividends</h2>
-  <p class="lede">Three small things in the code, and one large consequence for the call.</p>
+  <p class="lede">A drop happens at an open, when nobody can exercise. That one fact places it exactly, with no extra node.</p>
   <ul>
-    <li><b>The drop is a shift of the density.</b> \(x\) jumps by \(\ln(1-\delta)\) at the ex-date, so the step that
-      <i>starts</i> at \(t_d\) gets \(\varphi(u)\,e^{iu\ln(1-\delta)}\). This is exact, not an approximation, and costs nothing.</li>
-    <li><b>Exercise is cum-dividend.</b> The node value at \(t_d\) is the value just <i>before</i> the drop, \(t_d^-\). That is
-      the moment an American call holder exercises to capture the dividend.</li>
-    <li><b>Ex-dates are always nodes.</b> <code>exercise_grid</code> makes them knots and refines each segment on its own,
-      so every Richardson level contains every ex-date and every level still halves every step.</li>
+    <li><b>The drop is a shift of the density.</b> \(x\) jumps by \(\ln(1-\delta)\), so the step carrying it gets
+      \(\varphi(u)\,e^{iu\ln(1-\delta)}\). Exact, and free.</li>
+    <li><b>It rides on the step from the close before it.</b> The stock drops at the ex-date's open, after the previous close,
+      and the market is shut in between: no exercise is possible there. A proportional drop commutes with the diffusion over
+      an interval with no exercise, so it can sit anywhere in that step. <code>exercise_grid</code> attaches it to the step that
+      starts at the last close at or before the ex-date (or at now, for a drop tonight).</li>
+    <li><b>Exercise just before the drop means exercise at that close.</b> The node value at that close is cum-dividend: that
+      is when an American call holder exercises to capture the dividend. There is no exercise node at the ex-date itself.</li>
   </ul>
   <p><b>The call shortcut.</b> Between ex-dates, a call on a stock with \(q\le0\) and \(r\ge0\) is worth more alive than exercised.
     This is Merton's argument: with \(\tau\) the time to the next ex-date, holding until just before it is worth at least
-    \(Se^{-q\tau} - Ke^{-r\tau} \ge S-K\). The only moments early exercise can pay are just before a drop. So the
-    American call <i>is</i> the Bermudan on {ex-dates, expiry}, priced exactly in one pass over a handful of nodes instead of three
-    Bermudans with ~900 dates between them, about 70× faster. Section 4's boundary chart, switched to a call, shows it directly:
-    exercise points appear only at the ex-dates.</p>
+    \(Se^{-q\tau} - Ke^{-r\tau} \ge S-K\). That holds close by close too, so the only closes where exercise can pay are the ones
+    right before a drop. The call is then priced on {those closes, expiry} alone: the same price as the full daily grid, in a
+    handful of steps. Section 4's boundary chart, switched to a call, shows it: exercise points appear only at those closes.</p>
   <p><b>Why discrete matters.</b> Below, the same forward is reached two ways: with the discrete drops, and with no drops but a
     continuous yield \(q' = q - \ln\prod(1-\delta_i)\). The Europeans are identical, because they only see \(F\). The Americans are
     not: the exercise decision depends on <i>when</i> the value leaves the stock.</p>
   <div id="div-table"></div>
   <div class="grid-2">
-    <div class="chart-card"><h4>Exercise grid around the ex-dates (FAST, level 0)</h4>
-      <p class="note">One tick per exercise date. The steps that carry a dividend shift are marked.</p>
+    <div class="chart-card"><h4>The daily grid and where each drop lands</h4>
+      <p class="note">One point per step, at the close it starts from. Red: the steps that carry a drop. Dashed lines: the ex-dates themselves, which fall inside those steps.</p>
       <div id="div-grid"></div></div>
     <div class="chart-card"><h4>Boundary: discrete dividends vs the equivalent continuous yield</h4>
-      <p class="note">128 dates per unit time. For a put the discrete boundary slides down through each inter-dividend period and nearly
+      <p class="note">At the case's closes. For a put the discrete boundary slides down through each inter-dividend period and nearly
         vanishes just before the drop: right before an ex-date, waiting a moment is worth the dividend, so only a very deep put is exercised.
         Right after it, the boundary jumps back up. The continuous-yield boundary has none of this structure.</p>
       <div id="div-boundary"></div></div>
   </div>
-  <div class="where">Code: <code>cos_market.exercise_grid</code> (knots, <code>log_shift</code>), <code>_Cos.phi</code>,
+  <div class="where">Code: <code>cos_market.exercise_grid</code> (the anchor close, <code>log_shift</code>), <code>_Cos.phi</code>,
     <code>cos_py.call_exercises_only_on_ex_dates</code>, the <code>is_call and …</code> branch of <code>cos_py.american</code>.</div>
 </section>
 
 <!-- 6 ---------------------------------------------------------------------------------------- -->
-<section class="panel" id="richardson">
-  <h2>6. Bermudan → American: Richardson extrapolation</h2>
-  <p class="lede">The engine only prices Bermudans. The American is the limit as the step \(h\) between exercise dates goes to zero, reached by extrapolation.</p>
-  <p>Write a Bermudan price with exercise step \(h = 1/\#\text{steps}\) as an expansion in \(h\), then solve for the intercept from three levels \(h,\ h/2,\ h/4\):</p>
-  $$ v(h) = A + c_1 h + c_2 h^{1.5} + \dots \qquad\Rightarrow\qquad
-     \begin{pmatrix}1 & h_0 & h_0^{1.5}\\ 1 & h_1 & h_1^{1.5}\\ 1 & h_2 & h_2^{1.5}\end{pmatrix}
-     \begin{pmatrix}A\\c_1\\c_2\end{pmatrix} = \begin{pmatrix}v_0\\v_1\\v_2\end{pmatrix}. $$
+<section class="panel" id="frequency">
+  <h2>6. Exercise once a day: why the price is a Bermudan, not a continuous American</h2>
+  <p class="lede">An equity option can only be exercised once a day, at the close. pyamcos prices exactly that: one Bermudan on the closes, no limit taken.</p>
   <ul>
-    <li><b>Why \(1.5\) and not the paper's integers.</b> Found empirically against a near-exact ALO reference: \((1, 1.5)\) from
-      128/256/512 dates gave a worst error of 2.7e-6 over six put cases. The paper's \((1,2,3)\) from 8–64 dates gave up to 3e-3.
-      The leading \(h\) term is the Bermudan's discrete-monitoring error. The \(h^{1.5}\) term is consistent with the
-      square-root behaviour of the American boundary near expiry, though in the code it is an empirical choice, not a derivation.</li>
-    <li><b>Nested grids.</b> The levels come from <code>exercise_grid(m0, level)</code>, not from a larger <code>m0</code>. The
-      per-segment \(\lceil m_0\cdot\text{len}\rceil\) only halves every step exactly when the level doubles it. The probe behind this
-      chart got that wrong at first and its extrapolations drifted by 3e-4.</li>
-    <li><b>Price, delta and gamma</b> are each extrapolated with the same weights.</li>
+    <li><b>The contract is daily.</b> The exercise decision is made at the close and settles on that close. Between two closes the
+      holder has no right to act on intraday moves. A continuous-exercise American gives the holder rights the contract does not
+      have, so it overprices, most for short-dated, deep in-the-money puts.</li>
+    <li><b>Earlier versions did take the continuous limit</b>, by Richardson extrapolation over Bermudans with 128, 256 and 512
+      dates. That is gone: it priced the wrong contract, and it cost about 900 steps where the daily grid has one per day.
+      On fit-service's Pi, short TLT expiries went from 182 s and 240 s to 5.8 s and 9.7 s.</li>
+    <li><b>Exercise now still counts.</b> Trading the stock now and exercising today locks in today's intrinsic, so the price is
+      floored at intrinsic (section 1).</li>
   </ul>
-  <div class="grid-2">
-    <div class="chart-card"><h4>Bermudan price against \(h\), near \(h = 0\)</h4>
-      <p class="note">Points: Bermudans at m₀ = 16, levels 0–7, N = 1024 (the coarsest are off to the right). Curve: the fit through ACCURATE's three levels (red), whose intercept at \(h=0\) is the American.</p>
-      <div id="rich-chart"></div></div>
-    <div class="chart-card"><h4>American − Bermudan against \(h\), log-log</h4>
-      <p class="note">Against the finer-reference extrapolation. A slope of 1 is first-order convergence in the exercise step: the \(c_1h\) term dominates.</p>
-      <div id="rich-loglog"></div></div>
-  </div>
-  <div id="rich-out"></div>
-  <div class="where">Code: <code>cos_py.american</code>, <code>cos_py.richardson</code>, <code>RICH_EXPONENTS</code>; presets <code>FAST</code> / <code>ACCURATE</code> in <code>cos_pricer.py</code>.</div>
+  <p>The chart prices this case with 1, 2, 3, 5, … evenly spaced exercise times over the same life. More times give more rights,
+    but the grids are not nested, so the curve is not monotone: what matters is where the closes fall relative to the drops. For a
+    call with no borrow, any grid with a close right before each drop gives the same price, because those are the only closes
+    where it is exercised. The densest grid (1000) stands in for continuous exercise; the gap to the case's own daily grid is
+    what a continuous model would overstate.</p>
+  <div class="chart-card"><h4>Price against the number of evenly spaced exercise times</h4>
+    <p class="note">Log scale in the count. The red point is the case's own daily grid (from the bar above). The European (one exercise time, at expiry) is drawn for reference.</p>
+    <div id="freq-chart"></div></div>
+  <div id="freq-out"></div>
+  <div class="where">Code: <code>cos_py.american</code> (one Bermudan + the floor), <code>cos_market.exercise_grid</code>.</div>
 </section>
 
 <!-- 7 ---------------------------------------------------------------------------------------- -->
@@ -287,8 +296,8 @@
     <li><b>Coarse grid.</b> 12 log-spaced \(\sigma\) in \([0.002, 1.5]\). Each \(\sigma\) is one chain recursion, all strikes
       inside it. The \(\sigma\)s are independent and the compiled pass runs without the GIL, so they go on a thread pool (2.5× on 4
       cores, 14× on 32, bit-identical to serial).</li>
-    <li><b>Invert.</b> Per strike, make the price column monotone in \(\sigma\) (<code>np.maximum.accumulate</code>: FAST's
-      ~1e-5 pricing noise can make a deep column wiggle), drop flat points, and interpolate \(\sigma(\text{price})\) with PCHIP,
+    <li><b>Invert.</b> Per strike, make the price column monotone in \(\sigma\) (<code>np.maximum.accumulate</code>: pricing
+      noise can make a deep column wiggle), drop flat points, and interpolate \(\sigma(\text{price})\) with PCHIP,
       which is shape-preserving and so never invents a second root.</li>
     <li><b>Fine grid.</b> A geometric grid with step ratio 1.03 (at most 40 points) over \([0.85\min, 1.2\max]\) of the coarse
       vols, priced and inverted again. A third grid around any strike that fell outside it.</li>
@@ -305,7 +314,7 @@
   </div>
   <div class="grid-2">
     <div class="chart-card"><h4>Smile: true vol against the vol recovered from the American price</h4>
-      <p class="note">Prices made with ACCURATE, one strike at a time, so each strike has its own vol; inverted with the library defaults (FAST). Exercise sentinels plot at 0.</p>
+      <p class="note">Prices made with N = 1024, one strike at a time, so each strike has its own vol; inverted with the library default N = 512. Exercise sentinels plot at 0.</p>
       <div id="iv-smile"></div></div>
     <div class="chart-card"><h4>The inversion, for one strike: its price column on both grids</h4>
       <p class="note">The horizontal line is the target price; the vertical line is where PCHIP put the vol. Full range, log σ: the coarse grid only brackets.</p>
@@ -316,7 +325,7 @@
       <p class="note">Geometric steps of 3 % in σ; PCHIP interpolates σ as a function of price between these points.</p>
       <div id="iv-column-fine"></div></div>
     <div class="chart-card"><h4>Recovered − true vol (total vol units)</h4>
-      <p class="note">Two sources, each divided through by vega: FAST's pricing error against the ACCURATE prices that made the quotes (zero on the exact call path), and PCHIP's interpolation error on the fine grid.</p>
+      <p class="note">Two sources, each divided through by vega: the N = 512 pricing error against the N = 1024 prices that made the quotes, and PCHIP's interpolation error on the fine grid.</p>
       <div id="iv-err"></div></div>
   </div>
   <div id="iv-out"></div>
@@ -366,13 +375,14 @@
 <!-- 10 --------------------------------------------------------------------------------------- -->
 <section class="panel" id="validation">
   <h2>10. Validation and speed</h2>
-  <p class="lede">The test suite checks COS against an independent Crank-Nicolson PDE engine (nx 1201/2401, nt 1000/2000,
-    Richardson-combined). Those references are hard-coded in <code>tests/test_cos.py</code> and priced live here. This table
-    does not depend on the bar above.</p>
+  <p class="lede">The independent check: a put exercisable at two closes, priced by direct quadrature. At the first close the
+    continuation is a closed-form Black put (on the ex-dividend forward, when a drop follows that close), so the price is one
+    integral over the stock at that close, done on a fine grid in the standard normal. Nothing in it uses COS. The same two
+    cases are in <code>tests/test_cos.py</code>. This table does not depend on the bar above.</p>
   <div id="val-out"></div>
-  <p>A caution on reading the errors. At the 1e-5 level both methods have discretisation error, and the PDE reference has its own.
-    The test tolerances are 2e-5 (put, no dividends) and 3e-5 (with dividends). Section 6's spread of extrapolations is the honest
-    measure of COS's own uncertainty.</p>
+  <p>The test suite also checks: exercise at expiry only equals Black; moving a drop anywhere between two closes leaves the price
+    unchanged; adding closes to a nested grid never lowers a put; the call shortcut equals the full daily grid; a drop tonight
+    (frac 0) is honoured and a past one ignored.</p>
   <div class="where">Code: <code>tests/test_cos.py</code>. Speed: <code>_Cos.run</code> (NumPy/SciPy FFT) against <code>cos_core.bermudan_pass</code> (own radix-2 FFT, no GIL), same grid.</div>
 </section>
 </main>

@@ -28,6 +28,7 @@ function readCase() {
     flag: data.get("flag"), spot: Number(data.get("spot")), strike: Number(data.get("strike")),
     rate: Number(data.get("rate")), borrow: Number(data.get("borrow")), sigma: Number(data.get("sigma")),
     divs: parseDividends(String(data.get("divs"))),
+    closes: Math.max(1, Math.round(Number(data.get("closes")))), first: Number(data.get("first")),
   };
 }
 
@@ -106,7 +107,8 @@ function showDerived(caseInput) {
   const forwardValue = caseInput.spot * divFactor * Math.exp(caseInput.rate - caseInput.borrow);
   byId("derived").textContent =
     `→ D = e^(−r) = ${fixed(discount, 6)}   ∏(1−δ) = ${fixed(divFactor, 6)}   F = S·∏(1−δ)·e^(r−q) = ${fixed(forwardValue, 4)}` +
-    `   x₀ = ln(S/K) = ${fixed(Math.log(caseInput.spot / caseInput.strike), 4)}`;
+    `   x₀ = ln(S/K) = ${fixed(Math.log(caseInput.spot / caseInput.strike), 4)}` +
+    `   life = ${fixed(caseInput.first + caseInput.closes - 1, 2)} days, first close at t = ${fixed(caseInput.first / (caseInput.first + caseInput.closes - 1), 4)}`;
 }
 
 // ---- 1, 2. overview & conventions -------------------------------------------------------------------
@@ -123,24 +125,24 @@ async function renderOverview(caseInput) {
     ["r = −ln D", fixed(data.rate, 8)],
     ["q backed out of F", sci(data.q_implied)],
     ["x₀ = ln(S/K)", fixed(data.log_moneyness, 6)],
-    ["path", data.shortcut ? `call shortcut: one exact Bermudan on ${data.ex_date_nodes} steps (ex-dates + expiry)`
-      : "Richardson over 3 Bermudans"],
+    ["exercise closes", `${data.exercise.length}: t = ${fixed(data.exercise[0], 4)}, ${data.exercise.length > 1 ? fixed(data.exercise[1], 4) + ", …, " : ""}1`],
+    ["path", data.shortcut ? `call shortcut: only the closes before a drop, and expiry (${data.grid.n_steps} steps)`
+      : `every close (${data.grid.n_steps} steps)`],
   ], [1]);
   const right = block(host, "Prices");
   makeTable(right, ["", "price", "delta", "gamma", "time"], [
-    ["American, FAST", fixed(data.fast.price), fixed(data.fast.delta, 5), fixed(data.fast.gamma, 5), millis(data.fast.ms)],
-    ["American, ACCURATE", fixed(data.accurate.price), fixed(data.accurate.delta, 5), fixed(data.accurate.gamma, 5), millis(data.accurate.ms)],
+    ["American (daily closes), N = 512", fixed(data.price.price), fixed(data.price.delta, 5), fixed(data.price.gamma, 5), millis(data.price.ms)],
+    [`same, N = ${data.reference.N}`, fixed(data.reference.price), "", "", ""],
     ["European by COS", fixed(data.european), "", "", ""],
     ["Black on F (exact European)", fixed(data.black), "", "", ""],
     ["intrinsic, max on spot", fixed(data.intrinsic), "", "", ""],
-    ["early-exercise premium (ACCURATE − European)", fixed(data.accurate.price - data.european), "", "", ""],
+    ["early-exercise premium (American − European)", fixed(data.price.price - data.european), "", "", ""],
   ], [1, 2, 3, 4]);
   paragraph(right, `COS European − Black = ${sci(data.european - data.black)}: with proportional dividends S_T is exactly lognormal with mean F, so the European is Black on F.`, "note");
-  const levels = block(byId("overview-out"), "Richardson levels and the N each one really uses");
-  makeTable(levels, ["preset", "level", "steps", "Δ min", "N asked", "N used", "b − a"],
-    data.levels.map((row) => [row.settings, row.level, row.n_steps, fixed(row.dt_min, 5), row.N_asked, row.N_used, fixed(row.range, 3)]),
-    [1, 2, 3, 4, 5, 6]);
-  if (data.shortcut) paragraph(levels, "This case takes the call shortcut, so these levels are not used: the table shows what a put or a positive-borrow call would need.", "note");
+  const grid = block(byId("overview-out"), "The grid the backward pass runs on");
+  makeTable(grid, ["steps", "first step (now → today's close)", "shortest later step", "steps carrying a drop", "N asked", "N used", "b − a"],
+    [[data.grid.n_steps, fixed(data.grid.first_dt, 5), fixed(data.grid.rest_dt_min, 5), data.grid.shifted, data.grid.N_asked, data.grid.N_used, fixed(data.grid.range, 3)]],
+    [0, 1, 2, 3, 4, 5, 6]);
   return data;
 }
 
@@ -198,7 +200,7 @@ async function renderDensity(caseInput) {
 // ---- 4. recursion -----------------------------------------------------------------------------------
 
 async function renderRecursion(caseInput) {
-  const data = await post("/api/recursion", { ...caseInput, n_dates: Number(byId("rec-dates").value) });
+  const data = await post("/api/recursion", caseInput);
   const snapshotSeries = data.snapshots.map((snap, position) => ({
     name: `continuation, t = ${fixed(snap.t, 3)}`, color: SNAPSHOT_COLORS[position % 4],
     x: snap.moneyness.map((ratio) => ratio * caseInput.strike), y: snap.continuation,
@@ -206,7 +208,7 @@ async function renderRecursion(caseInput) {
   const first = data.snapshots[0];
   const stars = data.snapshots.filter((snap) => snap.s_star !== null);
   lineChart(byId("rec-snapshots"), {
-    xLabel: "S at that date", yLabel: "value", height: 300,
+    xLabel: "S at that close", yLabel: "value", height: 300,
     series: [
       { name: "payoff", color: COLORS.ink, width: 1.5, x: first.moneyness.map((ratio) => ratio * caseInput.strike), y: first.payoff },
       ...snapshotSeries,
@@ -226,19 +228,19 @@ async function renderRecursion(caseInput) {
     xLabel: "k", yLabel: "|V_k|", logY: true, height: 230,
     series: [
       { name: "at expiry (payoff)", color: COLORS.gray, x: index, y: data.expiry_coeffs.map((value) => Math.max(value, 1e-18)) },
-      { name: "at the first date after t = 0", color: COLORS.blue, x: index, y: data.start_coeffs.map((value) => Math.max(value, 1e-18)) },
+      { name: "at today's close", color: COLORS.blue, x: index, y: data.start_coeffs.map((value) => Math.max(value, 1e-18)) },
     ],
   });
   const host = byId("rec-out");
   host.replaceChildren();
   makeTable(host, ["", "value"], [
-    ["steps (ex-dates are extra knots)", data.n_steps], ["shortest step Δ", fixed(data.dt_min, 5)],
+    ["steps (one per close)", data.n_steps], ["first step, now → today's close", fixed(data.first_dt, 5)],
     ["N used", data.N], ["[a, b]", `[${fixed(data.a, 3)}, ${fixed(data.b, 3)}]`],
     ["Bermudan price, Python loop shown here", fixed(data.price_opened, 10)],
     ["Bermudan price, compiled bermudan_pass", fixed(data.price_compiled, 10)],
     ["difference", sci(data.price_opened - data.price_compiled)],
-    ["dates with an exercise region", `${exercised.length} of ${data.boundary.length}`],
-    ["American (FAST), for comparison", fixed(data.price_american, 10)],
+    ["closes with an exercise region", `${exercised.length} of ${data.boundary.length}`],
+    ["American (library call, N = 512), for comparison", fixed(data.price_american, 10)],
   ], [1]);
 }
 
@@ -256,11 +258,15 @@ async function renderDividends(caseInput) {
     ["difference", "", fixed(data.discrete.c.american - data.continuous.c.american), sci(data.discrete.c.european - data.continuous.c.european),
       fixed(data.discrete.p.american - data.continuous.p.american), sci(data.discrete.p.european - data.continuous.p.european)],
   ], [1, 2, 3, 4, 5]);
-  paragraph(host, data.call_shortcut ? "The discrete call here takes the exact ex-date shortcut." :
-    "The call shortcut is off here: the borrow is positive or the rate negative, so the call can be exercised between ex-dates too.", "note");
-  const starts = data.grid_times.slice(0, -1);
-  const widths = starts.map((start, position) => data.grid_times[position + 1] - start);
-  const shifted = starts.map((start, position) => (data.grid_shifts[position] !== 0 ? position : -1)).filter((position) => position >= 0);
+  paragraph(host, data.call_shortcut ? "The discrete call here takes the shortcut: it is priced on the closes before the drops, and expiry." :
+    "The call shortcut is off here: the borrow is positive or the rate negative, so the call can be exercised at any close.", "note");
+  makeTable(host, ["ex-date (frac)", "drop δ", "rides on the step from the close at", "ln(1−δ)"],
+    data.divs.map((row) => [fixed(row.t, 4), fixed(row.delta, 4), row.anchor === 0 ? "now (t = 0)" : fixed(row.anchor, 4), fixed(row.log_shift, 6)]),
+    [0, 1, 2, 3]);
+  const starts = data.step_starts;
+  const ends = data.exercise;
+  const widths = starts.map((start, position) => ends[position] - start);
+  const shifted = starts.map((start, position) => (data.step_shifts[position] !== 0 ? position : -1)).filter((position) => position >= 0);
   lineChart(byId("div-grid"), {
     xLabel: "t", yLabel: "step length Δ", height: 260, xDomain: [0, 1],
     series: [
@@ -282,48 +288,29 @@ async function renderDividends(caseInput) {
   });
 }
 
-// ---- 6. Richardson ----------------------------------------------------------------------------------
+// ---- 6. exercise frequency -------------------------------------------------------------------------
 
-async function renderRichardson(caseInput) {
-  const data = await post("/api/richardson", caseInput);
-  const reference = data.extrapolations[data.extrapolations.length - 1].price;
-  const hlines = [{ y: data.fit.A, label: `ACCURATE extrapolation ${fixed(data.fit.A, 6)}` }];
-  if (data.exact_call !== null) hlines.push({ y: data.exact_call, label: `exact call (ex-dates only) ${fixed(data.exact_call, 6)}` });
-  const zoomMax = 0.008;
-  const near = data.points.filter((row) => row.h <= zoomMax).map((row) => row.price).concat(hlines.map((line) => line.y));
-  const pad = (Math.max(...near) - Math.min(...near)) * 0.15;
-  lineChart(byId("rich-loglog"), {
-    xLabel: "h = 1 / steps", yLabel: "reference − Bermudan", logX: true, logY: true, height: 300,
+async function renderFrequency(caseInput) {
+  const data = await post("/api/frequency", caseInput);
+  const counts = data.points.map((row) => row.count);
+  lineChart(byId("freq-chart"), {
+    xLabel: "exercise times over the life (log scale)", yLabel: "price", logX: true, height: 300,
     series: [
-      { name: "reference − Bermudan", color: COLORS.blue, kind: "points", x: data.points.map((row) => row.h),
-        y: data.points.map((row) => (reference - row.price > 0 ? reference - row.price : null)) },
-      { name: "slope 1 guide", color: COLORS.gray, width: 1.5, dashed: true, x: data.points.map((row) => row.h),
-        y: data.points.map((row) => (reference - data.points[0].price) * row.h / data.points[0].h) },
+      { name: "evenly spaced exercise times", color: COLORS.blue, x: counts, y: data.points.map((row) => row.price) },
+      { name: "evenly spaced (points)", color: COLORS.blue, kind: "points", radius: 3, hideLegend: true, x: counts, y: data.points.map((row) => row.price) },
+      { name: `this case's daily grid (${data.own.count} closes)`, color: COLORS.red, kind: "points", radius: 6, x: [data.own.count], y: [data.own.price] },
     ],
+    hlines: [{ y: data.european, label: `European ${fixed(data.european, 4)}` }],
+    yFormat: (value) => formatNumber(value, 6),
   });
-  lineChart(byId("rich-chart"), {
-    xLabel: "h = 1 / steps", yLabel: "price", height: 300, xDomain: [0, zoomMax],
-    yDomain: [Math.min(...near) - pad, Math.max(...near) + pad],
-    series: [
-      { name: "fit A + c₁h + c₂h^1.5", color: COLORS.orange, x: data.fit.h, y: data.fit.price },
-      { name: "Bermudan, m₀ = 16, levels 0–7", color: COLORS.blue, kind: "points", x: data.points.map((row) => row.h), y: data.points.map((row) => row.price) },
-      { name: "ACCURATE's three levels", color: COLORS.red, kind: "points", radius: 5, x: data.accurate_used.map((row) => row.h), y: data.accurate_used.map((row) => row.price) },
-    ],
-    hlines,
-    xFormat: (value) => formatNumber(value, 3),
-    yFormat: (value) => formatNumber(value, 7),
-  });
-  const host = byId("rich-out");
+  const host = byId("freq-out");
   host.replaceChildren();
-  makeTable(host, ["extrapolation", "price", "− finer reference"],
-    data.extrapolations.map((row) => [row.label, fixed(row.price, 8), sci(row.price - reference)])
-      .concat([["library, FAST", fixed(data.library_fast, 8), sci(data.library_fast - reference)],
-        ["library, ACCURATE", fixed(data.library_accurate, 8), sci(data.library_accurate - reference)]]),
-    [1, 2]);
-  paragraph(host, `Fit coefficients: A = ${fixed(data.fit.A, 8)}, c₁ = ${fixed(data.fit.c1, 4)}, c₂ = ${fixed(data.fit.c15, 4)}. A Bermudan is always worth less than the American (fewer rights), so the points rise towards A as h → 0.`, "note");
-  makeTable(host, ["m₀·2^level", "steps", "Bermudan price", "time (N = 1024)"],
-    data.points.map((row) => [16 * 2 ** row.level, row.n_steps, fixed(row.price, 8), millis(row.ms)]), [0, 1, 2, 3]);
-  if (data.shortcut) paragraph(host, "This call takes the shortcut in the library: the Richardson numbers above are what the general path would give, against the exact ex-date Bermudan.", "note");
+  const densest = data.points[data.points.length - 1];
+  makeTable(host, ["exercise times", "price", "− European", "time"],
+    data.points.map((row) => [row.count, fixed(row.price, 6), fixed(row.price - data.european, 6), millis(row.ms)])
+      .concat([[`this case: ${data.own.count} daily closes`, fixed(data.own.price, 6), fixed(data.own.price - data.european, 6), millis(data.own.ms)]]),
+    [0, 1, 2, 3]);
+  paragraph(host, `A continuous-exercise model (approximated here by ${densest.count} times) would price this option ${fixed(densest.price - data.own.price, 6)} above the daily contract.`, "note");
 }
 
 // ---- 7. chain ---------------------------------------------------------------------------------------
@@ -351,7 +338,7 @@ async function renderChain(caseInput) {
   host.replaceChildren();
   const check = data.greeks_check;
   makeTable(host, ["", "value"], [
-    [`41 strikes, one recursion per level (FAST)`, millis(data.chain_ms)],
+    [`41 strikes, one recursion (N = 512)`, millis(data.chain_ms)],
     ["41 strikes one at a time (estimated from 3)", millis(data.one_by_one_ms)],
     [`delta at K = ${caseInput.strike}: series / bump ±${fixed(check.bump, 3)} in S`, `${fixed(check.delta, 6)} / ${fixed(check.delta_fd, 6)}`],
     [`gamma at K = ${caseInput.strike}: series / bump`, `${fixed(check.gamma, 6)} / ${fixed(check.gamma_fd, 6)}`],
@@ -510,11 +497,11 @@ async function renderValidation() {
   const data = await response.json();
   const host = byId("val-out");
   host.replaceChildren();
-  makeTable(host, ["case", "PDE reference", "FAST", "FAST − ref", "time", "ACCURATE", "ACCURATE − ref", "time"],
-    data.rows.map((row) => [row.case, fixed(row.reference, 7), fixed(row.fast, 7), sci(row.fast_err), millis(row.fast_ms),
-      fixed(row.accurate, 7), sci(row.accurate_err), millis(row.accurate_ms)]), [1, 2, 3, 4, 5, 6, 7]);
+  makeTable(host, ["case", "N", "quadrature", "COS", "COS − quadrature", "time"],
+    data.rows.map((row) => [row.case, row.N, fixed(row.reference, 10), fixed(row.cos, 10), sci(row.error), millis(row.ms)]),
+    [1, 2, 3, 4, 5]);
   const speed = data.speed;
-  makeTable(host, [`one Bermudan put, ${speed.n_steps} steps, N = ${speed.N}`, "time", "price"], [
+  makeTable(host, [`one daily Bermudan put, ${speed.n_steps} steps, N = ${speed.N}`, "time", "price"], [
     ["Python loop (_Cos.run, SciPy FFT)", millis(speed.python_ms), fixed(speed.python_price, 10)],
     ["compiled (bermudan_pass, own FFT, no GIL)", millis(speed.compiled_ms), fixed(speed.compiled_price, 10)],
   ], [1, 2]);
@@ -530,7 +517,7 @@ async function refreshAll() {
     section("cos", () => renderDensity(caseInput)),
     section("recursion", () => renderRecursion(caseInput)),
     section("dividends", () => renderDividends(caseInput)),
-    section("richardson", () => renderRichardson(caseInput)),
+    section("frequency", () => renderFrequency(caseInput)),
     section("chain", () => renderChain(caseInput)),
     section("ivs", () => renderImpliedVols(caseInput)),
   ]);
@@ -545,7 +532,6 @@ const refreshSoon = debounce(refreshAll, 450);
 form.addEventListener("input", refreshSoon);
 form.addEventListener("submit", (event) => event.preventDefault());
 byId("terms").addEventListener("input", debounce(() => section("cos", () => renderDensity(readCase())), 120));
-byId("rec-dates").addEventListener("change", () => section("recursion", () => renderRecursion(readCase())));
 for (const name of ["chain-lo", "chain-hi"]) byId(name).addEventListener("input", debounce(() => section("chain", () => renderChain(readCase())), 400));
 for (const name of ["iv-skew", "iv-curv"]) byId(name).addEventListener("input", debounce(() => section("ivs", () => renderImpliedVols(readCase())), 500));
 byId("iv-pick").addEventListener("change", drawIvColumn);
