@@ -7,6 +7,9 @@ forward_band_baw) plus `divs`, the projected proportional dividends for this exp
                                      option's life (e.g. business days to the
                                      ex-date / business days to expiry)
 
+exercise is the exercise times after now, as fractions of the life, strictly increasing, the last 1.0:
+the daily closes on the caller's clock (the first is today's close). The option is also exercisable now.
+
 Conventions, matching the BAW code:
     D     discount factor to expiry
     F     forward at expiry (after all dividends in divs)
@@ -24,8 +27,6 @@ Implied vols return two sentinels, and callers must keep them apart:
     nan  no solution: a quote below intrinsic (a bad quote, not exercise), an
          out-of-the-money quote of 0 (no bid), or anything else out of reach.
 """
-from __future__ import annotations
-
 import math
 import os
 from collections.abc import Sequence
@@ -39,10 +40,6 @@ from scipy.special import ndtr
 from . import cos_py as cos
 from .cos_market import Market, make_dividends
 from .forward_band import INTRINSIC_TOL, forward_band, parity_start, select_forward_strikes
-
-FAST = {"m0": 64, "n_levels": 3, "N": 512}     # about 2e-5 abs. on single strikes, 0.1-0.2 s per chain
-ACCURATE = {"m0": 128, "n_levels": 3, "N": 1024}  # about 3e-6, 0.5 s
-
 
 def _market(S: float, D: float, F: float, sigma: float, divs: Sequence[tuple[float, float]]) -> Market:
     dv = make_dividends([(t, d) for t, d in divs if 0.0 <= t < 1.0])   # t < 0: already in the spot
@@ -60,16 +57,17 @@ def _intrinsic(S, K, flag):
 
 
 def cos_price(S: float, K, D: float, F: float, sigma: float, flag: str,
-              divs: Sequence[tuple[float, float]] = (), settings: dict = FAST):
-    """American price. K may be an array: one recursion prices the whole chain."""
+              divs: Sequence[tuple[float, float]] = (), *, exercise: Sequence[float], N: int = 512):
+    """American price, exercisable now and at the `exercise` times. K may be an array: one recursion prices
+    the whole chain. N cosine terms (raised automatically when the one-step density is too narrow)."""
     if sigma <= 0:
         return _intrinsic(S, K, flag) if np.ndim(K) else float(_intrinsic(S, K, flag))
     mkt = _market(S, D, F, sigma, divs)
-    return cos.american(mkt, K, 1.0, flag == "c", **settings).price
+    return cos.american(mkt, K, 1.0, flag == "c", exercise, N).price
 
 
 def cos_implied_vol(price: float, S: float, K: float, D: float, F: float, flag: str,
-                    divs: Sequence[tuple[float, float]] = (), settings: dict = FAST) -> float:
+                    divs: Sequence[tuple[float, float]] = (), *, exercise: Sequence[float], N: int = 512) -> float:
     """Single-quote American IV (total std dev). 0.0 = exercise (in the money, quote at
     intrinsic); nan if no solution (below intrinsic, or an out-of-the-money quote of 0)."""
     intrinsic = float(_intrinsic(S, K, flag))
@@ -77,7 +75,7 @@ def cos_implied_vol(price: float, S: float, K: float, D: float, F: float, flag: 
         return 0.0 if intrinsic > 0.0 and price >= intrinsic - INTRINSIC_TOL else math.nan
 
     def f(s):
-        return cos_price(S, K, D, F, s, flag, divs, settings) - price
+        return cos_price(S, K, D, F, s, flag, divs, exercise=exercise, N=N) - price
 
     hi = 1.0
     while f(hi) < 0 and hi < 10.0:
@@ -114,7 +112,7 @@ def _invert_on_grid(prices, intr, grid, P):
 
 
 def cos_implied_vol_chain(prices, S: float, K_arr, D: float, F: float, flag: str,
-                          divs: Sequence[tuple[float, float]] = (), settings: dict = FAST,
+                          divs: Sequence[tuple[float, float]] = (), *, exercise: Sequence[float], N: int = 512,
                           sigma_lo: float = 0.002, sigma_hi: float = 1.5, n_coarse: int = 12,
                           ratio_fine: float = 1.03, max_fine: int = 40) -> np.ndarray:
     """IVs (total std dev) for a whole chain of one flag, using chain recursions
@@ -130,7 +128,7 @@ def cos_implied_vol_chain(prices, S: float, K_arr, D: float, F: float, flag: str
     intr = _intrinsic(S, K_arr, flag)
 
     def price_at(sigma):
-        return cos_price(S, K_arr, D, F, sigma, flag, divs, settings)
+        return cos_price(S, K_arr, D, F, sigma, flag, divs, exercise=exercise, N=N)
 
     def price_grid(g):
         # One backward pass per sigma, all strikes in it. The sigmas are independent and the
@@ -179,7 +177,7 @@ def _black_iv(price, F, K, D, flag):
 
 
 def forward_band_cos(call_bid, call_ask, put_bid, put_ask, strikes, S: float, D: float,
-                     divs: Sequence[tuple[float, float]] = (), settings: dict = FAST,
+                     divs: Sequence[tuple[float, float]] = (), *, exercise: Sequence[float], N: int = 512,
                      n_strikes: int = 12, **search) -> tuple[float, float]:
     """(F_bid, F_ask) by forward_band.forward_band with COS vols, the dividends held fixed: the
     forward then only moves the borrow. `search` passes rel_tol / width / max_widen / max_rounds."""
@@ -195,6 +193,6 @@ def forward_band_cos(call_bid, call_ask, put_bid, put_ask, strikes, S: float, D:
     grid = {"sigma_lo": 0.25 * seeds.min(), "sigma_hi": 4.0 * seeds.max()} if seeds.size else {}
 
     def implied_vols(rows: np.ndarray, at_strikes: np.ndarray, forward: float, flag: str) -> np.ndarray:
-        return cos_implied_vol_chain(rows, S, at_strikes, D, forward, flag, divs, settings, **grid)
+        return cos_implied_vol_chain(rows, S, at_strikes, D, forward, flag, divs, exercise=exercise, N=N, **grid)
 
     return forward_band(strike, c_bid, c_ask, p_bid, p_ask, implied_vols, start, **search)

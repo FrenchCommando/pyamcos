@@ -8,16 +8,15 @@ options by Fourier-cosine series expansions", Numer. Math. 114.
   coefficients split at the early-exercise point x*_m into a closed-form payoff
   part G_k and a continuation part C_k = disc * Re(I(x1, x2) @ (phi * V)).
   I is a Hankel plus a Toeplitz matrix, so C_k costs O(N log N) by FFT.
-* Proportional dividends: the step starting at an ex-date has its
-  characteristic function multiplied by exp(i u ln(1 - delta)).
-* American = Richardson extrapolation on Bermudans with 128, 256, 512 dates,
-  exponents (1, 1.5); see RICH_EXPONENTS below for why not the paper's scheme.
-  Special case: a call with q <= 0 and r >= 0 is exercised only just before an
-  ex-date or at expiry, so it is priced exactly as a Bermudan on those dates.
+* Proportional dividends: the step carrying a drop (the one starting at the last
+  exercise time before it) has its characteristic function multiplied by
+  exp(i u ln(1 - delta)).
+* American = exercisable now and once a day, at each close (float times from the
+  caller): one exact Bermudan. Special case: a call with q <= 0 and r >= 0 is
+  exercised only at the close before a drop or at expiry, priced on those alone.
 """
-from __future__ import annotations
-
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -231,9 +230,11 @@ N_MAX = 8192
 
 def _engine(mkt: Market, K, T: float, is_call: bool, steps: list[Step], N: int, L: float) -> _Cos:
     """Build the engine, raising N when the one-step density is too narrow for
-    the range: need u_max * sigma * sqrt(dt_min) >= 5, u_max = pi N / (b - a)."""
+    the range: need u_max * sigma * sqrt(dt_min) >= 5, u_max = pi N / (b - a).
+    The first step (now to the first exercise time, tiny for a snapshot just before the close) is left out:
+    it is only evaluated at the spot, never projected, and including it pushed N to the cap for ~3e-6."""
     eng = _Cos(mkt, K, T, is_call, N, L)
-    dt_min = min(st.dt for st in steps)
+    dt_min = min(st.dt for st in steps[1:] or steps)
     need = 5.0 * (eng.b - eng.a) / (math.pi * mkt.sigma * math.sqrt(dt_min))
     if need > N:                                  # the compiled FFT needs a power of two
         eng = _Cos(mkt, K, T, is_call, min(N_MAX, 1 << math.ceil(math.log2(need))), L)
@@ -255,11 +256,6 @@ def _run(eng: _Cos, steps: list[Step], exercise: bool, want_boundary: bool) -> C
     return CosResult(price, delta, gamma)
 
 
-def european(mkt: Market, K: float, T: float, is_call: bool, N: int = 256, L: float = 10.0) -> CosResult:
-    steps = exercise_grid(mkt, T, 1, ex_dates_only=True)
-    return _run(_engine(mkt, K, T, is_call, steps, N, L), steps, False, False)
-
-
 def bermudan(mkt: Market, K: float, T: float, is_call: bool, steps: list[Step],
              N: int = 256, L: float = 10.0, want_boundary: bool = False) -> CosResult:
     return _run(_engine(mkt, K, T, is_call, steps, N, L), steps, True, want_boundary)
@@ -270,50 +266,22 @@ Q_TOL = 1e-12   # q is backed out of the forward with logs, so a zero borrow arr
 
 def call_exercises_only_on_ex_dates(mkt: Market) -> bool:
     """With r >= 0 and q <= 0 a call is never worth exercising between dividends, so one Bermudan on the
-    ex-dates and expiry is exact. Was `q == 0.0`, which a derived q never met: every call took the
-    Richardson path (~900 steps), ~70x slower per pricing with the same price to 1e-10."""
+    closes before the drops and expiry is exact. Tested as q <= Q_TOL, not q == 0.0, which a derived q never meets."""
     return mkt.q <= Q_TOL and mkt.rate >= 0.0
 
 
-def richardson(values, h, exponents):
-    """Extrapolate v(h) = A + sum_j c_j h**p_j to h = 0 from len(values) levels.
-    values: list of scalars or of equal-length arrays (one per level)."""
-    n = len(values)
-    A = np.ones((n, n))
-    for j, p in enumerate(exponents[: n - 1]):
-        A[:, j + 1] = np.asarray(h, float) ** p
-    out = np.linalg.solve(A, np.asarray(values, float))[0]
-    return float(out) if np.ndim(out) == 0 else out
-
-
-# Bermudan -> American error behaves like c1 h + c2 h^1.5 (found empirically
-# against a near-exact ALO reference: worst error 2.7e-6 over 6 put cases). The
-# paper's integer powers (1, 2, 3) from 8..64 dates gave errors up to 3e-3.
-RICH_BASE, RICH_NLEVELS = 128, 3     # 128, 256, 512 dates
-RICH_EXPONENTS = (1.0, 1.5)
-
-
-def american(mkt: Market, K: float, T: float, is_call: bool,
-             m0: int = RICH_BASE, n_levels: int = RICH_NLEVELS,
-             exponents: tuple[float, ...] = RICH_EXPONENTS,
-             N: int = 1024, L: float = 10.0) -> CosResult:
-    """American price.
-    * Call with q <= 0, r >= 0: exact Bermudan on ex-dates and expiry.
-    * Otherwise Richardson on Bermudans with about m0 * 2**j dates, j < n_levels.
-      Each inter-dividend segment gets ceil(m0 * len / T) * 2**j dates, so
-      ex-dates stay nodes and every level exactly halves every step."""
+def american(mkt: Market, K: float, T: float, is_call: bool, exercise: Sequence[float],
+             N: int = 512, L: float = 10.0) -> CosResult:
+    """American price as traded: exercisable now (t = 0) and at the exercise times `exercise` (the daily
+    closes, the last at T), priced exactly as one Bermudan (exercise_grid). A call with q <= 0 and r >= 0 is
+    only ever exercised at the close before a drop or at expiry, so it is priced on those times alone: the
+    same optimum in fewer steps."""
     S = mkt.spot
+    steps = exercise_grid(mkt, T, exercise)
     if is_call and call_exercises_only_on_ex_dates(mkt):
-        r = bermudan(mkt, K, T, True, exercise_grid(mkt, T, 1, ex_dates_only=True), N, L)
-    else:
-        res, h = [], []
-        for j in range(n_levels):
-            steps = exercise_grid(mkt, T, m0, j)
-            res.append(bermudan(mkt, K, T, is_call, steps, N, L))
-            h.append(T / len(steps))
-        r = CosResult(richardson([x.price for x in res], h, exponents),
-                      richardson([x.delta for x in res], h, exponents),
-                      richardson([x.gamma for x in res], h, exponents))
+        anchors = sorted({step.t0 for step in steps if step.log_shift and step.t0 > 0.0} | {T})
+        steps = exercise_grid(mkt, T, anchors)
+    r = bermudan(mkt, K, T, is_call, steps, N, L)
     # immediate exercise at t = 0
     Ka = np.asarray(K, float)
     intrinsic = np.maximum(S - Ka, 0.0) if is_call else np.maximum(Ka - S, 0.0)

@@ -8,6 +8,13 @@
 - **`MANIFEST.in` is load-bearing despite being one line**: setuptools swaps the extension
   source from `.pyx` to `.c` after cythonizing, so without the explicit include the `.pyx`
   falls out of the sdist and building a wheel from the sdist fails.
+- **Exercise is once a day, at the closes (2026-11-29), not continuous.** `exercise=` (the closes as
+  fractions of the life, the last 1.0) replaced `settings=`; `FAST`, `ACCURATE`, `richardson()` and
+  `european()` are gone, and with them the Crank-Nicolson goldens (they priced continuous exercise).
+  The price is one exact Bermudan plus the intrinsic floor; each dividend rides on the step from the
+  close before it (the market is shut between that close and the ex-date open). `_engine` leaves the
+  first step out of the N rule: a snapshot just before the close forced N = 2048 to 8192 for ~3e-6.
+  This breaks the API: release it as 2.0.0, not 1.0.x. Same change as fit-service 037f77f.
 - **Same source as fit-service's `fitsvc/core/cos_*.py` and `forward_band.py`**, with two
   differences: the compiled extension is required here (fit-service keeps a Python fallback),
   and the implied-vol sentinels separate exercise (0.0) from below intrinsic (NaN) here,

@@ -61,10 +61,11 @@ def parity_start(strike, call_bid, call_ask, put_bid, put_ask, D: float) -> floa
 
 
 def forward_band(strike, call_bid, call_ask, put_bid, put_ask, implied_vols: ImpliedVols, start: float,
-                 rel_tol: float = 1e-6, width: float = 1e-3, max_widen: int = 8,
+                 rel_tol: float = 1e-5, width: float = 1e-3, max_widen: int = 8,
                  max_rounds: int = 4) -> tuple[float, float]:
     """(F_bid, F_ask) over the selected strikes (select_forward_strikes), from `start` (rules in the
-    module doc). Both edges are found by bisection to rel_tol * F."""
+    module doc). Both edges are found by bisection to rel_tol * F: 1e-5 is under a tenth of a cent at F ~ 100,
+    below the quotes' 1-cent tick, and each halving costs a model inversion per flag."""
     cache: dict[float, np.ndarray] = {}
 
     def votes(forward: float) -> np.ndarray:
