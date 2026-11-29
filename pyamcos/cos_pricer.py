@@ -3,7 +3,7 @@
 The same (S, K, D, F, sigma, flag) arguments as pybaw (baw_price, baw_implied_vol,
 forward_band_baw) plus `divs`, the projected proportional dividends for this expiry:
 
-    divs = [(frac_i, delta_i), ...]   frac_i in (0, 1): ex-date position in the
+    divs = [(frac_i, delta_i), ...]   frac_i in [0, 1): ex-date position in the
                                      option's life (e.g. business days to the
                                      ex-date / business days to expiry)
 
@@ -45,7 +45,7 @@ ACCURATE = {"m0": 128, "n_levels": 3, "N": 1024}  # about 3e-6, 0.5 s
 
 
 def _market(S: float, D: float, F: float, sigma: float, divs: Sequence[tuple[float, float]]) -> Market:
-    dv = make_dividends([(t, d) for t, d in divs if 0.0 < t < 1.0])
+    dv = make_dividends([(t, d) for t, d in divs if 0.0 <= t < 1.0])   # t < 0: already in the spot
     prod = 1.0
     for d in dv:
         prod *= 1.0 - d.delta

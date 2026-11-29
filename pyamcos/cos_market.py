@@ -30,14 +30,15 @@ class Market:
     dividends: tuple[Dividend, ...] = field(default_factory=tuple)
 
     def divs_in(self, t0: float, t1: float) -> list[Dividend]:
-        """Dividends with t0 < t_d < t1 (an ex-date at expiry has no effect)."""
-        return [d for d in self.dividends if t0 < d.t < t1]
+        """Dividends with t0 <= t_d < t1. A drop at t0 is still ahead (at t = 0: tonight's ex-date, exercise
+        allowed before it); an ex-date at expiry has no effect."""
+        return [d for d in self.dividends if t0 <= d.t < t1]
 
     def with_sigma(self, sigma: float) -> Market:
         return Market(self.spot, self.rate, sigma, self.q, self.dividends)
 
     def div_factor(self, T: float) -> float:
-        """prod (1 - delta) over ex-dates in (0, T)."""
+        """prod (1 - delta) over ex-dates in [0, T)."""
         f = 1.0
         for d in self.divs_in(0.0, T):
             f *= 1.0 - d.delta
@@ -72,7 +73,7 @@ def exercise_grid(mkt: Market, T: float, n_base: int, level: int = 0,
     because the node value at t_d is the cum-dividend (pre-drop) value.
     """
     divs = mkt.divs_in(0.0, T)
-    knots = [0.0] + [d.t for d in divs] + [T]
+    knots = [0.0] + [d.t for d in divs if d.t > 0.0] + [T]   # a drop at t = 0 rides on the first step
     shift_at = {d.t: math.log1p(-d.delta) for d in divs}
     steps: list[Step] = []
     for a, b in itertools.pairwise(knots):

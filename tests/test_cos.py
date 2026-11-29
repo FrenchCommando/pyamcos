@@ -51,6 +51,20 @@ def test_american_with_dividends_matches_pde() -> None:
         assert abs(got - ref) < 3e-5, (flag, got, ref)
 
 
+def test_dividend_tonight_is_still_ahead() -> None:
+    """frac = 0 (ex-date on the next business day): the drop is ahead of the snapshot, exercise allowed before it.
+    With r = 0 a put is never exercised early, so it is Black on the ex-dividend forward. A deep call exercises
+    now, cum-dividend, rather than hold through a 5% drop. A past dividend (frac < 0) is in the spot: ignored."""
+    spot, drop = 100.0, 0.05
+    tonight = [(0.0, drop)]
+    put = float(cos_price(spot, 100.0, 1.0, spot * (1 - drop), 0.05, "p", tonight, ACCURATE))
+    assert abs(put - _black(spot * (1 - drop), 100.0, 1.0, 0.05, "p")) < 1e-6, put
+    call = float(cos_price(spot, 50.0, 0.999, spot * (1 - drop) / 0.999, 0.05, "c", tonight, ACCURATE))
+    assert call == spot - 50.0, call
+    past = float(cos_price(spot, 100.0, 1.0, spot, 0.05, "p", [(-0.1, drop)]))
+    assert past == float(cos_price(spot, 100.0, 1.0, spot, 0.05, "p")), past
+
+
 def test_chain_implied_vol_round_trip_short_expiry() -> None:
     """5 business days, total vol ~0.02-0.04: the regime where a coarse grid flattens the wing."""
     spot, discount = 687.44, 0.999265

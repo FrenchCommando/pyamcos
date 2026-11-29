@@ -12,8 +12,9 @@ Same as [pybaw](https://pypi.org/project/pybaw/):
 - `sigma` is the Black **total** vol (total standard deviation, `sigma_annual * sqrt(T)`).
 - Arguments are `(S, K, D, F, sigma, flag)`; time is normalised to `T = 1`, `r = -ln(D)`.
 - Prices are **raw premiums**; intrinsic is the American `max(S-K, 0)` / `max(K-S, 0)`.
-- Dividends are `divs = [(frac, delta), ...]`: `frac` in (0, 1) is the ex-date's position in the
-  option's life, `delta` the proportional drop. `F` is the forward after them, so with the
+- Dividends are `divs = [(frac, delta), ...]`: `frac` in [0, 1) is the ex-date's position in the
+  option's life, `delta` the proportional drop. `frac = 0` is an ex-date tonight: the drop is still
+  ahead and the option can be exercised before it. `frac < 0` is past (already in the spot) and ignored. `F` is the forward after them, so with the
   dividends fixed `F` only carries the borrow.
 - Implied-vol sentinels: `0.0` = exercise (in the money, quote at intrinsic); `NaN` = no vol
   (a quote below intrinsic, an out-of-the-money zero bid, or out of reach).
