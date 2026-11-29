@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyamcos"
-version = "1.0.0"
+version = "2.0.0"
 description = "American option pricing and implied volatility by the COS method, with discrete dividends (Cython)"
 readme = "README.md"
 license = "MIT"
