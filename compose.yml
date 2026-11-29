@@ -1,0 +1,30 @@
+name: pyamcos
+
+# The explainer behind the volatility-auth stack, as cos.volatility.fit. Mirrors fit-service:
+# joins the stack's external `proxy` network (the only coupling), publishes no host port, no auth
+# of its own (Authelia protects it at the edge), no state.
+#
+# This file is the Pi's compose file, copied over verbatim on every deploy: no hand edits there.
+# It runs the prebuilt image loaded from pyamcos-arm64.tar (deploy\build-arm64.bat). There is no
+# `build:` because the Pi's old Docker can't build it. seccomp=unconfined lets the arm64 image run
+# on the Pi's 32-bit userspace (see deploy/SETUP.md).
+
+networks:
+  proxy:
+    external: true       # created by the auth stack; do NOT create it here
+
+services:
+  app:
+    image: pyamcos:arm64           # loaded from the tar by `docker load`; never built here
+    security_opt:
+      - seccomp=unconfined
+      - no-new-privileges:true
+    container_name: pyamcos        # the name the docker nginx upstream resolves
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    expose:
+      - "8000"                     # internal only, NO published host port
+    networks:
+      - proxy

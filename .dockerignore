@@ -1,0 +1,18 @@
+# Keep the build context to what the image needs. Comments must sit on their own line: Docker only
+# treats a line STARTING with '#' as a comment.
+.venv/
+**/__pycache__/
+**/*.pyc
+.git/
+.github/
+# host-built extensions: the image compiles its own for the target arch
+**/*.so
+**/*.pyd
+**/*.c
+build/
+*.egg-info/
+# the shipped arm64 image itself
+*.tar
+deploy/
+tests/
+explainer/run.bat

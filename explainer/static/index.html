@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pyamcos explained</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex/dist/contrib/auto-render.min.js"></script>
+<link rel="stylesheet" href="/static/style.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<div class="layout">
+<nav class="toc">
+  <h1>pyamcos, explained</h1>
+  <p class="sub">Every number on this page is computed live by the library, through the FastAPI backend.</p>
+  <ol>
+    <li><a href="#overview">What one call does</a></li>
+    <li><a href="#conventions">Inputs → market</a></li>
+    <li><a href="#cos">The cosine expansion</a></li>
+    <li><a href="#recursion">Backward recursion &amp; boundary</a></li>
+    <li><a href="#dividends">Discrete dividends</a></li>
+    <li><a href="#richardson">Bermudan → American</a></li>
+    <li><a href="#chain">One recursion, whole chain</a></li>
+    <li><a href="#ivs">Implied vols</a></li>
+    <li><a href="#forward">The forward band</a></li>
+    <li><a href="#validation">Validation &amp; speed</a></li>
+  </ol>
+</nav>
+
+<main>
+<div class="case-bar">
+  <form id="case-form" autocomplete="off">
+    <label>flag <select name="flag"><option value="p">put</option><option value="c">call</option></select></label>
+    <label>S (spot) <input name="spot" type="number" step="any" value="100"></label>
+    <label>K (strike) <input name="strike" type="number" step="any" value="100"></label>
+    <label>r·T (rate) <input name="rate" type="number" step="any" value="0.04"></label>
+    <label>q·T (borrow) <input name="borrow" type="number" step="any" value="0"></label>
+    <label>σ total <input name="sigma" type="number" step="any" value="0.25"></label>
+    <label>dividends: frac:δ, … <input name="divs" class="wide" value="0.2:0.01, 0.45:0.012, 0.7:0.01, 0.95:0.012"></label>
+  </form>
+  <div class="derived" id="derived"></div>
+</div>
+
+<!-- 1 ---------------------------------------------------------------------------------------- -->
+<section class="panel" id="overview">
+  <h2>1. What one call to <code>cos_price</code> does</h2>
+  <p class="lede">The whole pipeline, then the live numbers for the case in the bar above. Change any input: every section re-runs.</p>
+  <ol class="pipeline">
+    <li><b>Market from quotes.</b> <code>_market</code> turns \((S, D, F, \sigma, \text{divs})\) into a flat-parameter GBM:
+      \(r = -\ln D\), and the carry \(q\) is whatever makes the dividends and the forward agree:
+      \(S\prod_i(1-\delta_i)\,e^{r-q} = F\).</li>
+    <li><b>Pick a path.</b> A call with \(q \le 0,\ r \ge 0\) is only ever exercised just before an ex-date, so it is one
+      exact Bermudan on the ex-dates and expiry. Everything else is a Richardson extrapolation over three Bermudans.</li>
+    <li><b>Exercise grids.</b> <code>exercise_grid</code> makes the ex-dates knots, then cuts every segment between knots into
+      \(\lceil m_0 \cdot \text{len}\rceil \cdot 2^{\text{level}}\) equal steps, so every level halves every step exactly.</li>
+    <li><b>Engine.</b> <code>_engine</code> fixes the truncation range \([a,b]\) and the number of cosine terms \(N\), raising
+      \(N\) (to a power of two) when the shortest step makes the transition density too narrow for the series.</li>
+    <li><b>Backward pass.</b> <code>bermudan_pass</code> (Cython, no GIL) runs the COS recursion on the cosine coefficients from
+      expiry to \(t=0\) and returns \(v,\ \partial_x v,\ \partial_x^2 v\) at \(x_0=\ln(S/K)\) for every strike at once.</li>
+    <li><b>Extrapolate.</b> Price, delta and gamma are each Richardson-combined over the three levels with error exponents \((1, 1.5)\).</li>
+    <li><b>Floor.</b> Anything below intrinsic becomes intrinsic (exercise at \(t=0\), which the recursion never does: \(t=0\) is not a node).</li>
+  </ol>
+
+  <h3>Live: this case</h3>
+  <div id="overview-out" class="grid-2"></div>
+  <div class="where">Code: <code>cos_pricer.cos_price</code> → <code>cos_pricer._market</code> → <code>cos_py.american</code> →
+    <code>cos_market.exercise_grid</code> → <code>cos_py._engine</code> → <code>cos_core.bermudan_pass</code> → <code>cos_py.richardson</code>.</div>
+</section>
+
+<!-- 2 ---------------------------------------------------------------------------------------- -->
+<section class="panel" id="conventions">
+  <h2>2. Inputs → market</h2>
+  <p class="lede">The conventions are pybaw's. They are what make one engine serve every expiry.</p>
+  <ul>
+    <li><b>Time is normalised to \(T=1\).</b> The engine never sees calendar time. \(\sigma\) is the <i>total</i> standard
+      deviation \(\sigma_{\text{ann}}\sqrt{T}\), \(r=-\ln D\) is the rate times \(T\), and a dividend's position is
+      \(\text{frac}\in[0,1)\), its place in the option's life (business days to ex-date / business days to expiry, say).
+      At \(\text{frac}=0\) the drop is tonight: still ahead, with exercise allowed before it, carried by the first step.
+      A negative frac is already in the spot and is dropped.
+      Two expiries with the same total vol, discount and fractional dividend schedule are the same problem.</li>
+    <li><b>Dividends are proportional:</b> \(S(t_d^+) = (1-\delta)\,S(t_d^-)\). That keeps the log price a Lévy process with
+      deterministic jumps, so the characteristic function stays closed-form and the problem stays homogeneous in \((S,K)\), which
+      section 7 relies on.</li>
+    <li><b>\(F\) is the forward after the dividends.</b> With the dividends fixed, the only free thing \(F\) still sets is
+      \(q\): a borrow cost. When you fit a forward (section 9), you imply the borrow, never the dividends.</li>
+    <li><b>Prices are raw premiums</b> (not forward/undiscounted), and intrinsic is the American one, \(\max(S-K,0)\),
+      on spot, not on the forward.</li>
+  </ul>
+  $$ r = -\ln D, \qquad q = r - \ln\frac{F}{S\prod_i (1-\delta_i)}, \qquad \mu = r - q - \tfrac12\sigma^2 . $$
+  <p>The bar above takes \(r\) and the borrow \(q\) as inputs and builds \(D=e^{-r}\) and \(F = S\prod(1-\delta_i)e^{r-q}\)
+    from them, so you can move one thing at a time. The library then backs \(q\) out of \(F\) again: you can check below that it
+    comes back to the borrow you typed, up to rounding. A zero borrow comes back as about 1e-17, not 0.0, which is why the call
+    shortcut tests \(q \le 10^{-12}\) (<code>Q_TOL</code>) rather than \(q = 0\). The old test was <code>q == 0.0</code>, which a
+    backed-out \(q\) never met, so every call took the ~900-step Richardson path.</p>
+  <div id="conventions-out"></div>
+  <div class="where">Code: <code>cos_pricer._market</code>, <code>cos_market.Market</code>, <code>cos_py.Q_TOL</code>.</div>
+</section>
+
+<!-- 3 ---------------------------------------------------------------------------------------- -->
+<section class="panel" id="cos">
+  <h2>3. The cosine expansion</h2>
+  <p class="lede">Fang &amp; Oosterlee's idea: on a finite interval, a density's cosine coefficients are its characteristic
+    function, sampled. A smooth density needs very few of them.</p>
+  <p>Work in log-moneyness \(x=\ln(S/K)\) with \(K=1\). Over a step of length \(\Delta\) with a dividend shift \(s=\ln(1-\delta)\)
+    (zero if no ex-date starts the step), the increment of \(x\) is Gaussian plus a constant, with characteristic function</p>
+  $$ \varphi(u) = \exp\!\Big(iu(\mu\Delta + s) - \tfrac12\sigma^2u^2\Delta\Big). $$
+  <p>Truncate to \([a,b]\) and expand the transition density in cosines. With \(u_k = k\pi/(b-a)\) and \(\sum'\) meaning the
+    \(k=0\) term is halved,</p>
+  $$ f(y\mid x) \approx \frac{2}{b-a}\sum_{k=0}^{N-1}{}' \operatorname{Re}\!\big[\varphi(u_k)\,e^{iu_k(x-a)}\big]\cos\!\big(u_k(y-a)\big). $$
+  <p>The coefficient in front of each cosine is \(\varphi\) evaluated at \(u_k\): there is no integral to compute. For a value
+    function \(v(\cdot, t+\Delta)\) with cosine coefficients \(V_k\), the discounted expectation is then</p>
+  $$ v(x,t) = e^{-r\Delta}\sum_{k=0}^{N-1}{}' \operatorname{Re}\!\big[\varphi(u_k)\,e^{iu_k(x-a)}\big]\,V_k ,
+     \qquad V_k = \frac{2}{b-a}\int_a^b v(y,t+\Delta)\cos\!\big(u_k(y-a)\big)\,dy. $$
+  <p>Two errors, and you control both:</p>
+  <ul>
+    <li><b>Series error.</b> The coefficients decay like \(e^{-\frac12\sigma^2u_k^2\Delta}\), Gaussian in \(k\), so the error
+      falls faster than any power of \(N\). The catch is \(\Delta\): a short step means a narrow density, a slowly decaying
+      \(\varphi\), and many more terms. <code>_engine</code> enforces \(u_{N}\,\sigma\sqrt{\Delta_{\min}} \ge 5\), so at the last
+      term \(|\varphi| \le e^{-12.5}\approx 4\times10^{-6}\), and raises \(N\) to the next power of two (capped at 8192) if not.
+      Section 1's table shows this: FAST's \(N=512\) is right at the edge for its 260-step level.</li>
+    <li><b>Truncation error.</b> The mass outside \([a,b]\). The code does not use the paper's cumulant rule. It takes every
+      strike's \(x_0\), and each one's terminal mean, and pads by \(L\sigma\sqrt{T}\) with \(L=10\) on both sides: ten standard
+      deviations, so the lost mass is far below the series error. Pricing a wide chain widens \([a,b]\), which in turn costs terms.</li>
+  </ul>
+  <div class="controls">
+    <label>N (cosine terms): <span id="terms-label">32</span> <input id="terms" type="range" min="2" max="96" value="12"></label>
+  </div>
+  <div class="grid-2">
+    <div class="chart-card"><h4>Transition density of \(y=\ln(S_T/K)\), one step \(0\to T\)</h4>
+      <p class="note">Exact normal against the \(N\)-term cosine series. Drag N down to 6–10 to see the series ring.</p>
+      <div id="density-chart"></div></div>
+    <div class="chart-card"><h4>Error against N (log scale)</h4>
+      <p class="note">Max density error, and the European price error against Black on \(F\) (exact here: proportional dividends keep \(S_T\) lognormal).</p>
+      <div id="density-conv"></div></div>
+  </div>
+  <div class="chart-card"><h4>Coefficient magnitudes \(|A_k|\)</h4>
+    <p class="note">Gaussian decay in \(k\): the reason a few dozen terms suffice for one long step.</p>
+    <div id="density-coeff"></div></div>
+  <div id="density-out"></div>
+  <div class="where">Code: <code>cos_py._Cos.__init__</code> (range, \(u_k\), weights), <code>_Cos.phi</code>, <code>cos_py._engine</code> (the \(N\) raise).</div>
+</section>
+
+<!-- 4 ---------------------------------------------------------------------------------------- -->
+<section class="panel" id="recursion">
+  <h2>4. The backward recursion and the exercise boundary</h2>
+  <p class="lede">A Bermudan is the cosine expansion applied backwards, one exercise date at a time, on the coefficients \(V_k\) instead of on the function.</p>
+  <p>At expiry, \(V_k(T)\) are the payoff's coefficients, in closed form. At each earlier exercise date \(t_m\) the value is
+    \(\max(g, c)\), payoff against continuation, and the two cross at one point \(x^*_m\). A put exercises on \([a, x^*_m]\) and
+    continues on \([x^*_m, b]\); a call does the opposite. So the new coefficients split at \(x^*_m\):</p>
+  $$ V_k(t_m) = \underbrace{G_k(a, x^*_m)}_{\text{payoff, closed form}} + \underbrace{C_k(x^*_m, b)}_{\text{continuation}} \qquad\text{(put)}. $$
+  <p>With \(\chi_k = \int_{x_1}^{x_2} e^{y}\cos(u_k(y-a))\,dy\) and \(\psi_k = \int_{x_1}^{x_2} \cos(u_k(y-a))\,dy\), both
+    elementary, the payoff part is \(G_k = \frac{2}{b-a}(\psi_k - \chi_k)\) for a put and \(\frac{2}{b-a}(\chi_k-\psi_k)\) for a
+    call. The continuation part is the step's expectation projected back onto cosines, restricted to \([x_1,x_2]\):</p>
+  $$ C_k(x_1,x_2) = e^{-r\Delta}\,\operatorname{Re}\sum_{j}{}' \varphi(u_j)V_j\,M_{kj},\qquad
+     M_{kj} = \frac{1}{b-a}\int_{x_1}^{x_2}\!\Big(e^{i(u_j+u_k)(y-a)} + e^{i(u_j-u_k)(y-a)}\Big)dy . $$
+  <p>\(M\) depends on \(j+k\) (a Hankel matrix) and \(j-k\) (a Toeplitz matrix). Each is built from one vector of \(2N-1\)
+    numbers \(\int e^{in\pi z/(b-a)}dz\), and a Hankel or Toeplitz matrix-vector product is a convolution. So \(C\) costs two
+    FFT convolutions of length \(2N\) sharing one FFT of \(\varphi V\): \(O(N\log N)\) per date instead of \(O(N^2)\). Length
+    \(2N\) is enough, not \(4N\): the wrap-around only lands on indices below \(N-2\), and the result is read at \(N-1\ldots2N-2\).</p>
+  <p><b>Finding \(x^*_m\).</b> Continuation and payoff are both available pointwise from the series. The boundary moves
+    smoothly from date to date, so the search starts from the previous date's \(x^*\) with Newton on
+    \(c(x) - g(x)\), using the series' own derivative. If that fails it falls back to scanning the in-the-money side (400 points in
+    the compiled pass) and bisecting. When there is no crossing (a call between dividends), it returns an end of the range, and
+    that date simply has no exercise region.</p>
+  <p><b>The last step</b>, \(t_1 \to 0\), is not an exercise date: the series is evaluated at every strike's \(x_0\), together
+    with its first two \(x\)-derivatives, which are just the series with \(iu_k\) and \(-u_k^2\) folded in. That is where delta and
+    gamma come from (section 7).</p>
+  <div class="controls">
+    <label>exercise dates per unit time, m₀ <select id="rec-dates"><option>8</option><option>16</option><option selected>32</option><option>64</option><option>128</option></select></label>
+  </div>
+  <div class="grid-2">
+    <div class="chart-card"><h4>Continuation against payoff, at four exercise dates</h4>
+      <p class="note">Both curves come from the series. Where they meet is \(S^*_m = K e^{x^*_m}\) (dots).</p>
+      <div id="rec-snapshots"></div></div>
+    <div class="chart-card"><h4>Exercise boundary \(S^*(t)\)</h4>
+      <p class="note">Dashed lines are ex-dates. A date with no exercise region has no point.</p>
+      <div id="rec-boundary"></div></div>
+  </div>
+  <div class="chart-card"><h4>Coefficient magnitudes \(|V_k|\): at expiry, and at the first date after \(t=0\)</h4>
+    <p class="note">Both decay only like \(k^{-2}\) (measured slope −2.0 to −2.3). At expiry the strike's kink does that. At every date,
+      so does the range end: a cosine series of a function whose slope is non-zero at \(a\) or \(b\) decays like \(k^{-2}\), and a put's
+      value near \(a\) is \(1-e^x\). Smooth pasting at \(x^*\) only adds a \(k^{-3}\) term. All of it is harmless, because the recursion
+      only ever uses \(\varphi V\), and \(\varphi\) is Gaussian in \(k\).</p>
+    <div id="rec-coeffs"></div></div>
+  <div id="rec-out"></div>
+  <div class="where">Code: <code>cos_py._Cos.run</code> (the loop shown here), <code>_Cos.G</code>, <code>_Cos.C</code>, <code>_Cos.boundary</code>;
+    compiled twins <code>_G</code>, <code>_C</code>, <code>_boundary</code>, <code>bermudan_pass</code> in <code>cos_core.pyx</code>.
+    The page runs the Python loop step by step to record the snapshots, and compares its price with the compiled pass.</div>
+</section>
+
+<!-- 5 ---------------------------------------------------------------------------------------- -->
+<section class="panel" id="dividends">
+  <h2>5. Discrete dividends</h2>
+  <p class="lede">Three small things in the code, and one large consequence for the call.</p>
+  <ul>
+    <li><b>The drop is a shift of the density.</b> \(x\) jumps by \(\ln(1-\delta)\) at the ex-date, so the step that
+      <i>starts</i> at \(t_d\) gets \(\varphi(u)\,e^{iu\ln(1-\delta)}\). This is exact, not an approximation, and costs nothing.</li>
+    <li><b>Exercise is cum-dividend.</b> The node value at \(t_d\) is the value just <i>before</i> the drop, \(t_d^-\). That is
+      the moment an American call holder exercises to capture the dividend.</li>
+    <li><b>Ex-dates are always nodes.</b> <code>exercise_grid</code> makes them knots and refines each segment on its own,
+      so every Richardson level contains every ex-date and every level still halves every step.</li>
+  </ul>
+  <p><b>The call shortcut.</b> Between ex-dates, a call on a stock with \(q\le0\) and \(r\ge0\) is worth more alive than exercised.
+    This is Merton's argument: with \(\tau\) the time to the next ex-date, holding until just before it is worth at least
+    \(Se^{-q\tau} - Ke^{-r\tau} \ge S-K\). The only moments early exercise can pay are just before a drop. So the
+    American call <i>is</i> the Bermudan on {ex-dates, expiry}, priced exactly in one pass over a handful of nodes instead of three
+    Bermudans with ~900 dates between them, about 70× faster. Section 4's boundary chart, switched to a call, shows it directly:
+    exercise points appear only at the ex-dates.</p>
+  <p><b>Why discrete matters.</b> Below, the same forward is reached two ways: with the discrete drops, and with no drops but a
+    continuous yield \(q' = q - \ln\prod(1-\delta_i)\). The Europeans are identical, because they only see \(F\). The Americans are
+    not: the exercise decision depends on <i>when</i> the value leaves the stock.</p>
+  <div id="div-table"></div>
+  <div class="grid-2">
+    <div class="chart-card"><h4>Exercise grid around the ex-dates (FAST, level 0)</h4>
+      <p class="note">One tick per exercise date. The steps that carry a dividend shift are marked.</p>
+      <div id="div-grid"></div></div>
+    <div class="chart-card"><h4>Boundary: discrete dividends vs the equivalent continuous yield</h4>
+      <p class="note">128 dates per unit time. For a put the discrete boundary slides down through each inter-dividend period and nearly
+        vanishes just before the drop: right before an ex-date, waiting a moment is worth the dividend, so only a very deep put is exercised.
+        Right after it, the boundary jumps back up. The continuous-yield boundary has none of this structure.</p>
+      <div id="div-boundary"></div></div>
+  </div>
+  <div class="where">Code: <code>cos_market.exercise_grid</code> (knots, <code>log_shift</code>), <code>_Cos.phi</code>,
+    <code>cos_py.call_exercises_only_on_ex_dates</code>, the <code>is_call and …</code> branch of <code>cos_py.american</code>.</div>
+</section>
+
+<!-- 6 ---------------------------------------------------------------------------------------- -->
+<section class="panel" id="richardson">
+  <h2>6. Bermudan → American: Richardson extrapolation</h2>
+  <p class="lede">The engine only prices Bermudans. The American is the limit as the step \(h\) between exercise dates goes to zero, reached by extrapolation.</p>
+  <p>Write a Bermudan price with exercise step \(h = 1/\#\text{steps}\) as an expansion in \(h\), then solve for the intercept from three levels \(h,\ h/2,\ h/4\):</p>
+  $$ v(h) = A + c_1 h + c_2 h^{1.5} + \dots \qquad\Rightarrow\qquad
+     \begin{pmatrix}1 & h_0 & h_0^{1.5}\\ 1 & h_1 & h_1^{1.5}\\ 1 & h_2 & h_2^{1.5}\end{pmatrix}
+     \begin{pmatrix}A\\c_1\\c_2\end{pmatrix} = \begin{pmatrix}v_0\\v_1\\v_2\end{pmatrix}. $$
+  <ul>
+    <li><b>Why \(1.5\) and not the paper's integers.</b> Found empirically against a near-exact ALO reference: \((1, 1.5)\) from
+      128/256/512 dates gave a worst error of 2.7e-6 over six put cases. The paper's \((1,2,3)\) from 8–64 dates gave up to 3e-3.
+      The leading \(h\) term is the Bermudan's discrete-monitoring error. The \(h^{1.5}\) term is consistent with the
+      square-root behaviour of the American boundary near expiry, though in the code it is an empirical choice, not a derivation.</li>
+    <li><b>Nested grids.</b> The levels come from <code>exercise_grid(m0, level)</code>, not from a larger <code>m0</code>. The
+      per-segment \(\lceil m_0\cdot\text{len}\rceil\) only halves every step exactly when the level doubles it. The probe behind this
+      chart got that wrong at first and its extrapolations drifted by 3e-4.</li>
+    <li><b>Price, delta and gamma</b> are each extrapolated with the same weights.</li>
+  </ul>
+  <div class="grid-2">
+    <div class="chart-card"><h4>Bermudan price against \(h\), near \(h = 0\)</h4>
+      <p class="note">Points: Bermudans at m₀ = 16, levels 0–7, N = 1024 (the coarsest are off to the right). Curve: the fit through ACCURATE's three levels (red), whose intercept at \(h=0\) is the American.</p>
+      <div id="rich-chart"></div></div>
+    <div class="chart-card"><h4>American − Bermudan against \(h\), log-log</h4>
+      <p class="note">Against the finer-reference extrapolation. A slope of 1 is first-order convergence in the exercise step: the \(c_1h\) term dominates.</p>
+      <div id="rich-loglog"></div></div>
+  </div>
+  <div id="rich-out"></div>
+  <div class="where">Code: <code>cos_py.american</code>, <code>cos_py.richardson</code>, <code>RICH_EXPONENTS</code>; presets <code>FAST</code> / <code>ACCURATE</code> in <code>cos_pricer.py</code>.</div>
+</section>
+
+<!-- 7 ---------------------------------------------------------------------------------------- -->
+<section class="panel" id="chain">
+  <h2>7. One recursion prices a whole chain; Greeks for free</h2>
+  <p class="lede">GBM with proportional dividends is homogeneous of degree one in \((S, K)\). That one fact is why a chain costs the same as a single strike.</p>
+  $$ P(S, K) = K\,v\big(\ln(S/K)\big) \qquad\Rightarrow\qquad
+     \Delta = \frac{K\,v_x}{S},\qquad \Gamma = \frac{K\,(v_{xx} - v_x)}{S^2}. $$
+  <p>The recursion is done once for \(K=1\). The exercise boundary in \(S/K\) is the same for every strike, and the final series is
+    evaluated at each strike's \(x_0\). The derivatives \(v_x, v_{xx}\) are exact derivatives of the series, not bumps. The only
+    cost of a wide chain is a wider \([a,b]\) (section 3), which can raise \(N\).</p>
+  <div class="controls">
+    <label>K / S from <input id="chain-lo" type="number" step="0.05" value="0.6"></label>
+    <label>to <input id="chain-hi" type="number" step="0.05" value="1.8"></label>
+  </div>
+  <div class="grid-2">
+    <div class="chart-card"><h4>American, European and intrinsic against strike</h4><div id="chain-price"></div></div>
+    <div class="chart-card"><h4>Early-exercise premium: American − European</h4><div id="chain-eep"></div></div>
+    <div class="chart-card"><h4>Delta against strike</h4><div id="chain-delta"></div></div>
+    <div class="chart-card"><h4>Gamma against strike</h4><div id="chain-gamma"></div></div>
+  </div>
+  <div id="chain-out"></div>
+  <div class="where">Code: <code>_Cos.__init__</code> (<code>x0</code> per strike, range covering all of them), the end of <code>_Cos.run</code> / <code>bermudan_pass</code> (<code>v, v1, v2</code>), <code>cos_py._run</code> (the \(K, S\) scaling).</div>
+</section>
+
+<!-- 8 ---------------------------------------------------------------------------------------- -->
+<section class="panel" id="ivs">
+  <h2>8. Implied vols: invert a chain on vol grids, not strike by strike</h2>
+  <p class="lede">A root search per strike costs about 15 pricings per strike. The chain inverter prices every strike on a grid of vols instead, then inverts each strike's price-vs-vol column by monotone interpolation.</p>
+  <ol>
+    <li><b>Coarse grid.</b> 12 log-spaced \(\sigma\) in \([0.002, 1.5]\). Each \(\sigma\) is one chain recursion, all strikes
+      inside it. The \(\sigma\)s are independent and the compiled pass runs without the GIL, so they go on a thread pool (2.5× on 4
+      cores, 14× on 32, bit-identical to serial).</li>
+    <li><b>Invert.</b> Per strike, make the price column monotone in \(\sigma\) (<code>np.maximum.accumulate</code>: FAST's
+      ~1e-5 pricing noise can make a deep column wiggle), drop flat points, and interpolate \(\sigma(\text{price})\) with PCHIP,
+      which is shape-preserving and so never invents a second root.</li>
+    <li><b>Fine grid.</b> A geometric grid with step ratio 1.03 (at most 40 points) over \([0.85\min, 1.2\max]\) of the coarse
+      vols, priced and inverted again. A third grid around any strike that fell outside it.</li>
+    <li><b>Bid and ask share every recursion:</b> <code>prices</code> can be \((n_\text{sets}, n_K)\).</li>
+  </ol>
+  <p><b>Two sentinels, kept apart on purpose.</b> <code>0.0</code> means exercise: in the money and quoted at intrinsic (within
+    <code>INTRINSIC_TOL</code> = 1e-9), so the holder exercises and there is no vol. <code>NaN</code> means no solution: a quote
+    below intrinsic (a bad quote, not exercise), an out-of-the-money zero bid, or a quote out of reach. Downstream code must not
+    treat these two the same.</p>
+  <div class="controls">
+    <label>skew (∂σ/∂ln K, total) <input id="iv-skew" type="number" step="0.05" value="0.1"></label>
+    <label>curvature <input id="iv-curv" type="number" step="0.05" value="0.2"></label>
+    <label>strike to inspect <select id="iv-pick"></select></label>
+  </div>
+  <div class="grid-2">
+    <div class="chart-card"><h4>Smile: true vol against the vol recovered from the American price</h4>
+      <p class="note">Prices made with ACCURATE, one strike at a time, so each strike has its own vol; inverted with the library defaults (FAST). Exercise sentinels plot at 0.</p>
+      <div id="iv-smile"></div></div>
+    <div class="chart-card"><h4>The inversion, for one strike: its price column on both grids</h4>
+      <p class="note">The horizontal line is the target price; the vertical line is where PCHIP put the vol. Full range, log σ: the coarse grid only brackets.</p>
+      <div id="iv-column"></div></div>
+  </div>
+  <div class="grid-2">
+    <div class="chart-card"><h4>The same strike, zoomed on the fine grid</h4>
+      <p class="note">Geometric steps of 3 % in σ; PCHIP interpolates σ as a function of price between these points.</p>
+      <div id="iv-column-fine"></div></div>
+    <div class="chart-card"><h4>Recovered − true vol (total vol units)</h4>
+      <p class="note">Two sources, each divided through by vega: FAST's pricing error against the ACCURATE prices that made the quotes (zero on the exact call path), and PCHIP's interpolation error on the fine grid.</p>
+      <div id="iv-err"></div></div>
+  </div>
+  <div id="iv-out"></div>
+  <div class="where">Code: <code>cos_pricer.cos_implied_vol_chain</code>, <code>_invert_on_grid</code>, <code>cos_implied_vol</code> (the single-strike Brent version).</div>
+</section>
+
+<!-- 9 ---------------------------------------------------------------------------------------- -->
+<section class="panel" id="forward">
+  <h2>9. The forward band: where call and put vols agree</h2>
+  <p class="lede">For Americans, put-call parity is only an inequality, so the forward cannot be read off the quotes. It is the \(F\) at which the model's call and put vols agree, and with bid/ask quotes that is a band.</p>
+  <ol>
+    <li><b>Strikes that may vote</b> (<code>usable_forward_strikes</code>): all four quotes finite, ask ≥ bid, and every quote
+      strictly above intrinsic. A quote at intrinsic is exercise, so it has no vol to compare. Intrinsic uses spot only, so this
+      set does not depend on the \(F\) being searched for. The <code>n_strikes</code> usable strikes nearest the spot are kept.</li>
+    <li><b>Start</b> at the mean parity forward of their mids, \(K + (C_\text{mid}-P_\text{mid})/D\). The vol grid is seeded from Black vols at that start, \([0.25\min, 4\max]\), so the inverter only covers near-money vols.</li>
+    <li><b>Votes at a trial \(F\).</b> Invert calls and puts (bid and ask) at that \(F\). A strike votes <i>too low</i> (−1) when
+      call bid vol &gt; put ask vol, since a higher \(F\) lowers call vols and raises put vols. It votes <i>too high</i> (+1) when
+      put bid vol &gt; call ask vol, and does not vote when the two vol intervals overlap.</li>
+    <li><b>Band.</b> \(\text{balance}(F) = \#\text{high} - \#\text{low}\) never decreases in \(F\). The band is
+      \([\inf\{F:\text{balance}\ge0\},\ \sup\{F:\text{balance}\le0\}]\), each edge found by bisection to \(10^{-6}F\), after
+      widening the bracket until it holds.</li>
+    <li><b>Consensus.</b> On its own, one dissenting strike could drag the answer to the edge of the others' common range. So the
+      strikes still voting at the band's mid are dropped and the band recomputed, at most 4 rounds, until no active strike votes there.</li>
+  </ol>
+  <p>Each trial \(F\) re-prices the Americans at that \(F\), so the model's exercise decisions are those at that \(F\). The
+    search below is <code>forward_band_cos</code> itself. The page wraps its <code>cos_implied_vol_chain</code> to record every
+    trial forward, then rebuilds the votes from the recorded vols.</p>
+  <div class="controls">
+    <label>half-spread, % of mid <input id="fw-spread" type="number" step="0.5" value="2"></label>
+    <label>n_strikes <input id="fw-n" type="number" step="1" value="12"></label>
+    <label>skew <input id="fw-skew" type="number" step="0.05" value="0.1"></label>
+    <label>mark one strike's calls up by <input id="fw-bad" type="number" step="0.05" value="0"></label>
+    <button id="fw-run" type="button">Run the search</button>
+    <span class="status" id="fw-status">About 10 s, because each trial F inverts two chains.</span>
+  </div>
+  <div id="fw-out"></div>
+  <div class="grid-2">
+    <div class="chart-card"><h4>balance(F) at every forward the search priced</h4><div id="fw-balance"></div></div>
+    <div class="chart-card"><h4>Vol intervals per strike at a trial F</h4>
+      <div class="controls"><label>trial F <select id="fw-pick"></select></label></div>
+      <div id="fw-intervals"></div></div>
+  </div>
+  <div class="chart-card"><h4>Votes: strike × trial forward</h4><div id="fw-votes"></div></div>
+  <div class="where">Code: <code>forward_band.usable_forward_strikes</code>, <code>select_forward_strikes</code>, <code>parity_start</code>, <code>forward_band</code>; <code>cos_pricer.forward_band_cos</code>.</div>
+</section>
+
+<!-- 10 --------------------------------------------------------------------------------------- -->
+<section class="panel" id="validation">
+  <h2>10. Validation and speed</h2>
+  <p class="lede">The test suite checks COS against an independent Crank-Nicolson PDE engine (nx 1201/2401, nt 1000/2000,
+    Richardson-combined). Those references are hard-coded in <code>tests/test_cos.py</code> and priced live here. This table
+    does not depend on the bar above.</p>
+  <div id="val-out"></div>
+  <p>A caution on reading the errors. At the 1e-5 level both methods have discretisation error, and the PDE reference has its own.
+    The test tolerances are 2e-5 (put, no dividends) and 3e-5 (with dividends). Section 6's spread of extrapolations is the honest
+    measure of COS's own uncertainty.</p>
+  <div class="where">Code: <code>tests/test_cos.py</code>. Speed: <code>_Cos.run</code> (NumPy/SciPy FFT) against <code>cos_core.bermudan_pass</code> (own radix-2 FFT, no GIL), same grid.</div>
+</section>
+</main>
+</div>
+</body>
+</html>
