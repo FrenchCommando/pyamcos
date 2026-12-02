@@ -15,7 +15,7 @@ Cross-build an **arm64** image on the Windows desktop (WSL2) and ship the tar; t
 - WSL build env: Docker Engine + buildx + arm64 emulation in WSL2 Ubuntu, set up once as in
   fit-service's `deploy/SETUP.md` step 0. The binfmt registration is lost on every WSL shutdown:
   ```sh
-  sudo docker run --privileged --rm tonistiigi/binfmt --install arm64
+  docker run --privileged --rm tonistiigi/binfmt --install arm64
   ```
 
 ## 1. Build (desktop, Windows cmd, repo root, after committing)

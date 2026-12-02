@@ -13,7 +13,9 @@ rem
 rem Prereqs (one-time WSL setup: Docker + buildx + the armbuilder builder + arm64 emulation) are in
 rem deploy/SETUP.md step 0. Note: arm64 emulation (binfmt) is lost on every WSL shutdown and must be
 rem re-registered — if this fails with "exec format error", run SETUP.md step 0's binfmt line first.
-rem The first sudo in the WSL shell prompts for claudeuser's password.
+rem Runs as claudeuser without sudo: claudeuser is in WSL's docker group (fit-service SETUP.md step 0).
+rem --builder armbuilder is explicit so a missing builder fails instead of silently using
+rem the default (amd64-only) one.
 setlocal
 
 for /f %%l in ('git status --porcelain') do (
@@ -25,7 +27,7 @@ for /f %%c in ('git rev-parse HEAD') do set COMMIT=%%c
 if not exist build mkdir build
 git -c core.autocrlf=false archive --format=tar -o build\context.tar HEAD || exit /b 1
 
-wsl -d Ubuntu -- bash -lc "cd /mnt/c/Users/Martial/pyamcos && sudo docker buildx build --platform linux/arm64 --label org.opencontainers.image.revision=%COMMIT% -t pyamcos:arm64 -o type=docker,dest=pyamcos-arm64.tar - < build/context.tar"
+wsl -d Ubuntu -- bash -lc "cd /mnt/c/Users/Martial/pyamcos && docker buildx build --builder armbuilder --platform linux/arm64 --label org.opencontainers.image.revision=%COMMIT% -t pyamcos:arm64 -o type=docker,dest=pyamcos-arm64.tar - < build/context.tar"
 set RESULT=%ERRORLEVEL%
 del build\context.tar
 if %RESULT% neq 0 exit /b %RESULT%
