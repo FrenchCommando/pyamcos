@@ -353,8 +353,8 @@ def chain(case: Case, lower: float, upper: float, count: int) -> dict:
 
 def implied_vols(case: Case, skew: float, curvature: float) -> dict:
     """Prices a smile (N = 1024, one strike at a time, so every strike has its own vol), then re-runs the
-    first two stages of cos_implied_vol_chain with its defaults, keeping the grids, and checks the
-    result against the library call."""
+    first two stages of cos_implied_vol_chain with its defaults (the range from seeded_vol_range), keeping
+    the grids, and checks the result against the library call."""
     strikes = case.spot * np.linspace(0.8, 1.2, 17)
     log_k = np.log(strikes / case.forward)
     true_vol = np.maximum(case.sigma - skew * log_k + curvature * log_k ** 2, 0.01)
@@ -369,13 +369,15 @@ def implied_vols(case: Case, skew: float, curvature: float) -> dict:
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
             return np.vstack(list(pool.map(lambda sigma: case.price(strike=strikes, sigma=sigma), sigmas)))
 
+    sigma_lo, sigma_hi = cos_pricer.seeded_vol_range(prices, strikes, case.discount, case.forward, case.flag)
+
     def fine_grid(vals: np.ndarray) -> np.ndarray:        # cos_implied_vol_chain's fine_grid, its defaults
-        grid_lo = max(0.002, 0.85 * vals.min())
-        grid_hi = min(1.5, 1.2 * vals.max())
+        grid_lo = max(sigma_lo, 0.85 * vals.min())
+        grid_hi = min(sigma_hi, 1.2 * vals.max())
         count = int(min(40, max(4, math.ceil(math.log(grid_hi / grid_lo) / math.log(1.03)) + 1)))
         return np.geomspace(grid_lo, grid_hi, count)
 
-    coarse = np.geomspace(0.002, 1.5, 12)
+    coarse = np.geomspace(sigma_lo, sigma_hi, 12)
     coarse_prices = price_grid(sigmas=coarse)
     iv_coarse = _invert_on_grid(prices, intrinsic, coarse, coarse_prices)
     positive = iv_coarse[np.isfinite(iv_coarse) & (iv_coarse > 0)]

@@ -104,28 +104,57 @@ def _invert_on_grid(prices, intr, grid, P):
         col = np.maximum.accumulate(P[:, k])          # enforce monotone in sigma
         if p < col[0] or p > col[-1]:
             continue
-        keep = np.r_[True, np.diff(col) > 1e-12]
+        # A flat run (an in-the-money option exercised now at every sigma up to some level) keeps its LAST
+        # point: a quote above the flat price has a vol above the whole run. Keeping the first point read a
+        # quote just above intrinsic as a vol near the grid floor, and that stretched the fine grid.
+        keep = np.r_[np.diff(col) > 1e-12, True]
         if keep.sum() < 2:
             continue
         out[k] = float(PchipInterpolator(col[keep], grid[keep])(p))
     return out
 
 
+SIGMA_FLOOR, SIGMA_CAP = 0.002, 1.5   # the vol grid when no quote seeds it
+
+
+def seeded_vol_range(prices, K_arr, D: float, F: float, flag: str) -> tuple[float, float]:
+    """(sigma_lo, sigma_hi) for cos_implied_vol_chain: 0.25x to 4x the Black vols of the chain's
+    out-of-the-money quotes, whose vols are well defined and close to the American ones. A fixed floor in
+    total vol is wrong at one end or the other (0.002 is a low vol over a day, absurd over two years, where
+    it forced N to its cap), and in-the-money quotes near intrinsic carry no usable vol. Falls back to
+    (SIGMA_FLOOR, SIGMA_CAP) when no out-of-the-money quote has a Black vol."""
+    rows = np.atleast_2d(np.asarray(prices, float))
+    K_arr = np.asarray(K_arr, float)
+    otm = K_arr >= F if flag == "c" else K_arr <= F
+    seeds = [_black_iv(price, F, strike, D, flag)
+             for row in rows for price, strike in zip(row[otm], K_arr[otm], strict=True)
+             if np.isfinite(price) and price > 0.0]
+    seeds = np.array([seed for seed in seeds if np.isfinite(seed)])
+    if seeds.size == 0:
+        return SIGMA_FLOOR, SIGMA_CAP
+    return 0.25 * float(seeds.min()), 4.0 * float(seeds.max())
+
+
 def cos_implied_vol_chain(prices, S: float, K_arr, D: float, F: float, flag: str,
                           divs: Sequence[tuple[float, float]] = (), *, exercise: Sequence[float], N: int = 512,
-                          sigma_lo: float = 0.002, sigma_hi: float = 1.5, n_coarse: int = 12,
+                          sigma_lo: float | None = None, sigma_hi: float | None = None, n_coarse: int = 12,
                           ratio_fine: float = 1.03, max_fine: int = 40) -> np.ndarray:
     """IVs (total std dev) for a whole chain of one flag, using chain recursions
     instead of a root search per strike. `prices` is (n_K,) or (n_sets, n_K), e.g.
     bid and ask together: they share every recursion.
+      0. the vol range [sigma_lo, sigma_hi]: seeded_vol_range unless given;
       1. price all strikes on a coarse log-spaced sigma grid, invert by PCHIP;
       2. re-price on a fine geometric grid (step ratio_fine) covering the coarse
          IVs with margin, invert again;
       3. strikes still outside the fine grid get one more fine grid around them.
-    0.0 at or below intrinsic, nan if no solution."""
+    0.0 at or below intrinsic, nan if no solution (including a vol outside the range)."""
     P_in = np.atleast_2d(np.asarray(prices, float))
     K_arr = np.asarray(K_arr, float)
     intr = _intrinsic(S, K_arr, flag)
+    if sigma_lo is None or sigma_hi is None:
+        seeded_lo, seeded_hi = seeded_vol_range(P_in, K_arr, D, F, flag)
+        sigma_lo = seeded_lo if sigma_lo is None else sigma_lo
+        sigma_hi = seeded_hi if sigma_hi is None else sigma_hi
 
     def price_at(sigma):
         return cos_price(S, K_arr, D, F, sigma, flag, divs, exercise=exercise, N=N)

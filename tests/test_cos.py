@@ -19,7 +19,7 @@ from pyamcos import (
     forward_band_cos,
     usable_forward_strikes,
 )
-from pyamcos.cos_pricer import _black, _market
+from pyamcos.cos_pricer import _black, _invert_on_grid, _market
 
 # T = 1 normalised: D = exp(-r), F = S * prod(1 - delta) * exp(r - q), sigma = total vol.
 DAILY = list(np.arange(1, 21) / 20)          # 20 closes, the last at expiry
@@ -137,6 +137,35 @@ def test_chain_implied_vol_round_trip_short_expiry() -> None:
         otm = strikes >= forward if flag == "c" else strikes <= forward
         err = np.max(np.abs(both[:, otm] - true_vol[otm]))
         assert err < 2e-5, (flag, err)
+
+
+def test_chain_implied_vol_round_trip_long_expiry() -> None:
+    """252 closes with deep in-the-money puts near intrinsic: those once read as vols near the 0.002 floor,
+    stretched the fine grid to its 40-point cap and cost 1% of vol on the strikes with time value."""
+    spot, rate, borrow = 100.0, 0.045, 0.002
+    discount = math.exp(-rate)
+    forward = spot * 0.99 * math.exp(rate - borrow)
+    closes = list(np.arange(1, 253) / 252)
+    divs = [(0.5, 0.01)]
+    moneyness = np.linspace(-2.0, 2.0, 20)
+    strikes = spot * np.exp(0.25 * moneyness)
+    true_vol = 0.25 * (1.0 + 0.15 * (moneyness / 2.0) ** 2)
+    prices = np.array([cos_price(spot, k, discount, forward, v, "p", divs, exercise=closes)
+                       for k, v in zip(strikes, true_vol, strict=True)])
+    with_time_value = prices - np.maximum(strikes - spot, 0.0) > 0.05
+    both = cos_implied_vol_chain(np.vstack([prices, prices]), spot, strikes, discount, forward, "p", divs,
+                                 exercise=closes)
+    err = np.max(np.abs(both[:, with_time_value] - true_vol[with_time_value]) / true_vol[with_time_value])
+    assert err < 1e-3, err
+
+
+def test_flat_run_keeps_its_last_point() -> None:
+    """Price = intrinsic (5.0) from the grid floor up to sigma 0.2, then rises: a quote of 5.05, just above
+    intrinsic, sits between 0.2 and 0.4. Keeping the run's first point instead read it as 0.025."""
+    grid = np.array([0.002, 0.01, 0.05, 0.2, 0.4, 0.8])
+    column = np.array([[5.0], [5.0], [5.0], [5.0], [6.0], [8.0]])
+    vol = _invert_on_grid(np.array([5.05]), np.array([5.0]), grid, column)[0]
+    assert 0.2 < vol < 0.4, vol
 
 
 def test_sentinels_exercise_vs_below_intrinsic() -> None:

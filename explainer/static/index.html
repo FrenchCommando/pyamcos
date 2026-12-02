@@ -293,11 +293,16 @@
   <h2>8. Implied vols: invert a chain on vol grids, not strike by strike</h2>
   <p class="lede">A root search per strike costs about 15 pricings per strike. The chain inverter prices every strike on a grid of vols instead, then inverts each strike's price-vs-vol column by monotone interpolation.</p>
   <ol>
-    <li><b>Coarse grid.</b> 12 log-spaced \(\sigma\) in \([0.002, 1.5]\). Each \(\sigma\) is one chain recursion, all strikes
+    <li><b>Range.</b> 0.25× to 4× the Black vols of the chain's out-of-the-money quotes, at the forward the caller
+      passes (<code>seeded_vol_range</code>; \([0.002, 1.5]\) if none has one). Those vols are well defined and close to
+      the American ones. A fixed floor in total vol does not work: 0.002 is a low vol over a day but absurd over two
+      years, where the N rule pushed it to 8192 cosine terms.</li>
+    <li><b>Coarse grid.</b> 12 log-spaced \(\sigma\) over that range. Each \(\sigma\) is one chain recursion, all strikes
       inside it. The \(\sigma\)s are independent and the compiled pass runs without the GIL, so they go on a thread pool (2.5× on 4
       cores, 14× on 32, bit-identical to serial).</li>
     <li><b>Invert.</b> Per strike, make the price column monotone in \(\sigma\) (<code>np.maximum.accumulate</code>: pricing
-      noise can make a deep column wiggle), drop flat points, and interpolate \(\sigma(\text{price})\) with PCHIP,
+      noise can make a deep column wiggle), drop flat points (a flat run keeps its <em>last</em> point: a quote
+      just above intrinsic has a vol above the whole run where the option is exercised now), and interpolate \(\sigma(\text{price})\) with PCHIP,
       which is shape-preserving and so never invents a second root.</li>
     <li><b>Fine grid.</b> A geometric grid with step ratio 1.03 (at most 40 points) over \([0.85\min, 1.2\max]\) of the coarse
       vols, priced and inverted again. A third grid around any strike that fell outside it.</li>
